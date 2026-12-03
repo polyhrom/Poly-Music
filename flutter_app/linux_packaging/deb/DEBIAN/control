@@ -1,0 +1,13 @@
+Package: polymusic
+Version: __VERSION__
+Section: sound
+Priority: optional
+Architecture: __ARCH__
+Installed-Size: __INSTALLED_SIZE__
+Maintainer: Polyhrom <support@polyhrome.online>
+Homepage: https://music.polyhrome.online
+Depends: libgtk-3-0 | libgtk-3-0t64, libglib2.0-0 | libglib2.0-0t64, libasound2 | libasound2t64, libsecret-1-0
+Recommends: libayatana-appindicator3-1, xdg-utils
+Description: Poly Music desktop player
+ Native Flutter + Rust music player with SoundCloud, YouTube, Bandcamp,
+ local library playback, synced lyrics, Smart Wave, and Poly Connect sync.

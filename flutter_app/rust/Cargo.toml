@@ -1,0 +1,40 @@
+[package]
+name = "poly_core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+flutter_rust_bridge = "=2.11.1"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
+serde_json = "1"
+futures-util = "0.3"
+lofty = "0.25.1"
+polyhrome-shared = { path = "../../crates/shared" }
+polyhrome-provider-soundcloud = { path = "../../crates/provider-soundcloud" }
+polyhrome-provider-youtube = { path = "../../crates/provider-youtube" }
+polyhrome-engine = { path = "../../crates/engine" }
+polyhrome-lyrics = { path = "../../crates/lyrics" }
+polyhrome-provider-bandcamp = { path = "../../crates/provider-bandcamp" }
+rand = "0.8"
+zstd = { version = "0.13", default-features = false }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+polyhrome-audio = { path = "../../crates/audio" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+# Strip internal symbol tables and enable thin LTO in release builds so native
+# libraries (`poly_core.dll` / `libpoly_core.so`) are compact and much harder to
+# reverse-engineer while keeping `panic = "unwind"` for FRB FFI safety.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+debug = false

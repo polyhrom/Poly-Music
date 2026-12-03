@@ -1,0 +1,1030 @@
+// Client for the account server (music.polyhrome.online): session, auth, account, sync.
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:google_sign_in/google_sign_in.dart';
+import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
+
+import 'i18n.dart';
+import 'maintenance.dart' show MaintenanceController;
+
+const apiBase = 'https://music.polyhrome.online';
+
+/// A failed call: [code] is the server's machine code (e.g. "wrong_credentials"),
+/// "network" when the server could not be reached.
+class ApiException implements Exception {
+  ApiException(this.code, [this.body]);
+  final String code;
+  final Map<String, dynamic>? body;
+
+  /// A line for people.
+  String get message => switch (code) {
+        'wrong_credentials' => tr('Неверный логин или пароль'),
+        'username_taken' => tr('Это имя уже занято'),
+        'email_taken' => tr('Эта почта уже привязана к другому аккаунту'),
+        'telegram_taken' => tr('Этот Telegram уже привязан к другому аккаунту'),
+        'too_many_accounts' => tr('С этого интернета уже создано много аккаунтов. Войди в свой или попробуй позже'),
+        'google_taken' => tr('Этот Google-аккаунт уже привязан к другому аккаунту'),
+        'google_cancelled' => tr('Вход через Google отменён'),
+        'bad_token' => tr('Google не подтвердил вход, попробуй ещё раз'),
+        'bad_image' => tr('Это не похоже на картинку'),
+        'too_large' => tr('Слишком большой файл'),
+        'bad_username' => tr('Имя: 3–32 символа (буквы RU/EN/JP/CN, цифры, флаги стран, _ и .)'),
+        'bad_password' => tr('Пароль: от 8 символов'),
+        'bad_email' => tr('Проверь адрес почты'),
+        'bad_code' => tr('Неверный или устаревший код'),
+        'wrong_confirm' => tr('Код не совпадает с экраном устройства — проверь цифры'),
+        'denied' => tr('Вход отклонён'),
+        'expired' => tr('Код истёк — создай новый на том устройстве'),
+        'last_method' => tr('Это последний способ входа — сначала добавь другой'),
+        'need_username' => tr('Сначала задай имя пользователя или почту'),
+        'too_many_requests' => tr('Слишком много попыток, подожди немного'),
+        'mail_unavailable' => tr('Вход по почте пока недоступен'),
+        'telegram_unavailable' => tr('Вход через Telegram пока недоступен'),
+        'invite_disabled' => tr('Пользователь ограничил приглашения в лобби'),
+        'empty_message' => tr('Сообщение не может быть пустым'),
+        'text_too_short' => appLang.value == 'en'
+            ? 'Message is too short (at least 4 characters)'
+            : 'Слишком короткое сообщение (минимум 4 символа)',
+        'text_too_long' => appLang.value == 'en'
+            ? 'Message is too long (up to 2000 characters)'
+            : 'Слишком длинное сообщение (до 2000 символов)',
+        'too_long' => tr('Слишком длинное сообщение'),
+        'network' => tr('Нет связи с сервером'),
+        _ => tr('Что-то пошло не так — попробуй ещё раз'),
+      };
+
+  @override
+  String toString() => 'ApiException($code)';
+}
+
+class Account {
+  Account(this.json);
+  final Map<String, dynamic> json;
+  int get id => (json['id'] as num?)?.toInt() ?? 0;
+  String? get username => json['username'] is String ? json['username'] as String : null;
+  String? get displayName => json['display_name'] is String ? json['display_name'] as String : null;
+  String? get email => json['email'] is String ? json['email'] as String : null;
+  Map<String, dynamic>? get telegram =>
+      json['telegram'] is Map ? Map<String, dynamic>.from(json['telegram'] as Map) : null;
+  bool get hasPassword => json['has_password'] == true;
+  bool get google => json['google'] == true;
+  /// Beta tester (gets beta builds; shown with a «β» badge).
+  bool get tester => json['tester'] == true;
+  /// When the account was registered (server `created_at`, epoch ms).
+  DateTime? get createdAt =>
+      json['created_at'] is num ? DateTime.fromMillisecondsSinceEpoch((json['created_at'] as num).toInt()) : null;
+  /// Full URL of the profile picture, null = none.
+  String? get avatarUrl => json['avatar_local'] is String
+      ? json['avatar_local'] as String
+      : json['avatar'] is String
+          ? '$apiBase${json['avatar']}'
+          : null;
+  /// Full URL of the profile banner, null = none.
+  String? get bannerUrl => json['banner'] is String ? '$apiBase${json['banner']}' : null;
+  /// Session ID whose theme is shown on the public profile (null = auto).
+  int? get themeSessionId => (json['theme_session_id'] as num?)?.toInt();
+  String get title =>
+      displayName ?? username ?? email ?? (telegram?['name'] is String ? telegram!['name'] as String : null) ?? 'Poly Music';
+}
+
+class Api {
+  Api._();
+  static final instance = Api._();
+  static const _store = FlutterSecureStorage();
+  static const _tokenKey = 'poly_session_v1';
+
+  /// Unique per-launch client tag sent as `X-Poly-Client` so WS echoes from
+  /// this client's own mutations can be ignored cleanly.
+  static final String clientId = _makeClientId();
+
+  static String _makeClientId() {
+    final ts = DateTime.now().millisecondsSinceEpoch.toRadixString(36);
+    final rnd = math.Random().nextInt(1 << 30).toRadixString(36);
+    return 'fl-$ts-$rnd';
+  }
+
+  String? _token;
+  String? _streamTicket;
+  int _streamTicketExpMs = 0;
+  Future<String>? _ticketInflight;
+  int _sessionEpoch = 0;
+
+  /// Monotonic counter incremented on fresh sign-in and sign-out (never on `refreshMe`).
+  /// Used to invalidate in-flight requests/caches and remount top-level shells on switch.
+  int get sessionGeneration => _sessionEpoch;
+
+  /// Hook invoked (and awaited) inside [clearSession] to wipe account-scoped local state.
+  Future<void> Function()? onSessionCleared;
+
+  /// Hook invoked (and awaited) inside [_setSession] BEFORE activating a newly signed-in
+  /// account so leftover local data from any previous account is wiped first.
+  Future<void> Function(int accountId)? onBeforeSessionStart;
+  /// One client for every call: it keeps the connection open, so a request costs one
+  /// round trip (~0.2 s) instead of a new TLS handshake each time (~0.75 s) — what made
+  /// «Слушать вместе» feel laggy.
+  static final http.Client _http = http.Client();
+
+  /// The signed-in account (null = show the sign-in screen). Survives offline starts:
+  /// a cached session is trusted until the server answers 401.
+  final ValueNotifier<Account?> account = ValueNotifier(null);
+  bool get signedIn => _token != null;
+  String? get token => _token;
+  /// Short-lived signed stream ticket for browser `<audio>` (`?t=`), never the session token.
+  String? get streamTicket => _streamTicket;
+  /// Authorization header for downloads made outside [_call] (in-app updates).
+  Map<String, String> get authHeaders => _token == null ? const {} : {'Authorization': 'Bearer $_token'};
+
+  /// Fetches or reuses a valid `/api/music/ticket` (`?t=`) for web audio streaming.
+  Future<String> ensureStreamTicket() {
+    if (_token == null) return Future.value('');
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_streamTicket != null &&
+        _streamTicket!.isNotEmpty &&
+        nowMs + 30 * 60 * 1000 < _streamTicketExpMs) {
+      return Future.value(_streamTicket!);
+    }
+    return _ticketInflight ??= () async {
+      try {
+        final r = await _call('GET', '/api/music/ticket', null, true);
+        final t = r['ticket'] as String? ?? '';
+        final exp = (r['expires_at'] as num?)?.toInt() ?? (DateTime.now().millisecondsSinceEpoch + 6 * 3600 * 1000);
+        if (t.isNotEmpty) {
+          _streamTicket = t;
+          _streamTicketExpMs = exp;
+        }
+        return _streamTicket ?? '';
+      } catch (_) {
+        return _streamTicket ?? '';
+      } finally {
+        _ticketInflight = null;
+      }
+    }();
+  }
+
+  /// Short-lived signed ticket (`?t=`) for browser WebSocket connections (`/api/ws`).
+  Future<String?> wsTicket() async {
+    if (_token == null) return null;
+    final r = await _call('GET', '/api/ws/ticket', null, true, const Duration(seconds: 8), false);
+    final t = r['ticket'];
+    return t is String && t.isNotEmpty ? t : null;
+  }
+
+  /// Optional hooks for testing secure-storage failures (e.g. Linux AppImage without `gnome-keyring`).
+  @visibleForTesting
+  Future<String?> Function(String key)? debugSecureRead;
+  @visibleForTesting
+  Future<void> Function(String key, String value)? debugSecureWrite;
+  @visibleForTesting
+  Future<void> Function(String key)? debugSecureDelete;
+  @visibleForTesting
+  Future<Directory> Function()? debugFallbackDirProvider;
+
+  Future<void> _fallbackQueue = Future<void>.value();
+
+  Future<T> _serializedFallback<T>(Future<T> Function() fn) {
+    final next = _fallbackQueue.then((_) => fn());
+    _fallbackQueue = next.then((_) {}, onError: (_) {});
+    return next;
+  }
+
+  Future<File?> _fallbackSessionFile() async {
+    if (kIsWeb) return null;
+    try {
+      final dir = await (debugFallbackDirProvider ?? getApplicationSupportDirectory)();
+      if (!await dir.exists()) await dir.create(recursive: true);
+      return File('${dir.path}${Platform.pathSeparator}poly_session_fallback.json');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<Map<String, String>> _readFallbackMap() async {
+    try {
+      final file = await _fallbackSessionFile();
+      if (file == null || !await file.exists()) return <String, String>{};
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is! Map) return <String, String>{};
+      return <String, String>{
+        for (final e in decoded.entries)
+          if (e.key is String && e.value is String) e.key as String: e.value as String,
+      };
+    } catch (_) {
+      return <String, String>{};
+    }
+  }
+
+  Future<void> _writeFallbackMap(Map<String, String> data) async {
+    try {
+      final file = await _fallbackSessionFile();
+      if (file == null) return;
+      if (data.isEmpty) {
+        if (await file.exists()) await file.delete();
+        return;
+      }
+      final tmp = File('${file.path}.tmp');
+      await tmp.create(recursive: true);
+      if (Platform.isLinux || Platform.isMacOS) {
+        try {
+          await Process.run('chmod', ['600', tmp.path]);
+        } catch (_) {}
+      }
+      await tmp.writeAsString(jsonEncode(data));
+      if (Platform.isWindows && await file.exists()) await file.delete();
+      await tmp.rename(file.path);
+    } catch (_) {}
+  }
+
+  Future<String?> _readSecret(String key) async {
+    try {
+      final v = debugSecureRead != null
+          ? await debugSecureRead!(key)
+          : await _store.read(key: key);
+      if (v != null && v.isNotEmpty) return v;
+    } catch (_) {}
+    return _serializedFallback(() async {
+      final fb = await _readFallbackMap();
+      final v = fb[key];
+      return (v != null && v.isNotEmpty) ? v : null;
+    });
+  }
+
+  Future<void> _writeSecret(String key, String value) async {
+    try {
+      if (debugSecureWrite != null) {
+        await debugSecureWrite!(key, value);
+      } else {
+        await _store.write(key: key, value: value);
+      }
+      // Clean up any stale file-backed fallback entry once secure storage works again.
+      await _serializedFallback(() async {
+        final fb = await _readFallbackMap();
+        if (fb.containsKey(key)) {
+          fb.remove(key);
+          await _writeFallbackMap(fb);
+        }
+      });
+      return;
+    } catch (_) {
+      // Linux AppImage / headless desktop without an unlocked `libsecret` keyring:
+      // persist into an owner-only (`0600`) file instead of aborting login/registration.
+      await _serializedFallback(() async {
+        final fb = await _readFallbackMap();
+        fb[key] = value;
+        await _writeFallbackMap(fb);
+      });
+    }
+  }
+
+  Future<void> _deleteSecret(String key) async {
+    try {
+      if (debugSecureDelete != null) {
+        await debugSecureDelete!(key);
+      } else {
+        await _store.delete(key: key);
+      }
+    } catch (_) {}
+    await _serializedFallback(() async {
+      final fb = await _readFallbackMap();
+      if (fb.containsKey(key)) {
+        fb.remove(key);
+        await _writeFallbackMap(fb);
+      }
+    });
+  }
+
+  /// Commits a freshly authenticated session (e.g. desktop QR sign-in) through the
+  /// exact same isolation & secret-storage pipeline as password/OAuth sign-in.
+  Future<void> acceptSession(String token, Map<String, dynamic> user) =>
+      _setSession(token, user);
+
+  @visibleForTesting
+  Future<void> debugSaveSession(String token, Map<String, dynamic> user) =>
+      _setSession(token, user);
+
+  /// Loads the saved session. Returns true when there is one.
+  Future<bool> restore() async {
+    try {
+      _token = await _readSecret(_tokenKey);
+      final cached = await _readSecret('$_tokenKey.user');
+      if (_token != null && cached != null) account.value = Account(jsonDecode(cached) as Map<String, dynamic>);
+    } catch (_) {
+      _token = null;
+    }
+    if (_token != null) {
+      account.value ??= Account(const {'id': 0});
+      if (kIsWeb) ensureStreamTicket().then((_) {}, onError: (_) {});
+      refreshMe().then((_) {}, onError: (_) {}); // fresh profile in the background
+    }
+    return _token != null;
+  }
+
+  Future<void> _setSession(String token, Map<String, dynamic> user) async {
+    _sessionEpoch++;
+    final nextId = (user['id'] as num?)?.toInt() ?? 0;
+    await JsonCache.instance.clear();
+    if (onBeforeSessionStart != null) {
+      try {
+        await onBeforeSessionStart!(nextId);
+      } catch (_) {}
+    }
+    _token = token;
+    _streamTicket = null;
+    _streamTicketExpMs = 0;
+    await _writeSecret(_tokenKey, token);
+    _setUser(user);
+    if (kIsWeb) ensureStreamTicket().then((_) {}, onError: (_) {});
+  }
+
+  void _setUser(Map<String, dynamic> user) {
+    // A just-picked avatar stays on screen from its local file until restart (no
+    // flash while the server copy downloads); only the server's answer is saved.
+    // Never carry `avatar_local` across different accounts.
+    final nextId = (user['id'] as num?)?.toInt() ?? 0;
+    final prev = account.value;
+    final sameUser = prev != null && prev.id > 0 && prev.id == nextId;
+    final local = sameUser ? prev.json['avatar_local'] : null;
+    account.value = Account(local is String && user['avatar'] is String ? {...user, 'avatar_local': local} : user);
+    _writeSecret('$_tokenKey.user', jsonEncode(user)).catchError((_) {});
+  }
+
+  /// Shows a new avatar ([fileUri]) or none (null) at once, before the server
+  /// confirms. Returns a function that puts the previous one back.
+  VoidCallback showAvatarNow(String? fileUri) {
+    final prev = account.value;
+    if (prev == null) return () {};
+    account.value = Account({...prev.json, 'avatar_local': fileUri, if (fileUri == null) 'avatar': null});
+    return () => account.value = prev;
+  }
+
+  /// Forgets the session locally (after logout, 401 or account deletion).
+  /// The saved copy of a GET answer (any age), to show while the fresh one loads.
+  Future<Map<String, dynamic>?> cached(String path) => JsonCache.instance.read(path);
+
+  Future<void> clearSession() async {
+    _sessionEpoch++;
+    _token = null;
+    _streamTicket = null;
+    _streamTicketExpMs = 0;
+    await JsonCache.instance.clear();
+    try {
+      await _deleteSecret(_tokenKey);
+      await _deleteSecret('$_tokenKey.user');
+    } catch (_) {}
+    if (onSessionCleared != null) {
+      try {
+        await onSessionCleared!();
+      } catch (_) {}
+    }
+    account.value = null;
+  }
+
+  Future<Map<String, dynamic>> _call(
+    String method,
+    String path, [
+    Object? body,
+    bool noCache = false,
+    Duration timeout = const Duration(seconds: 20),
+    bool fallbackToCache = true,
+  ]) async {
+    final callEpoch = _sessionEpoch;
+    final uri = Uri.parse('$apiBase$path');
+    final headers = {
+      'Content-Type': 'application/json',
+      'X-Poly-Client': clientId,
+      if (_token != null) 'Authorization': 'Bearer $_token',
+      if (noCache) 'Cache-Control': 'no-cache',
+    };
+
+    // GET: offer the saved copy's ETag — a 304 means it is still current.
+    Map<String, dynamic>? cached;
+    if (method == 'GET' && !noCache) {
+      cached = await JsonCache.instance.read(path);
+      final etag = cached == null ? null : await JsonCache.instance.readEtag(path);
+      if (etag != null && etag.isNotEmpty) headers['If-None-Match'] = etag;
+    }
+
+    http.Response r;
+    try {
+      final req = http.Request(method, uri)..headers.addAll(headers);
+      if (body != null) req.body = jsonEncode(body);
+      r = await (() async {
+        final streamed = await _http.send(req);
+        return http.Response.fromStream(streamed);
+      })().timeout(timeout);
+    } catch (_) {
+      MaintenanceController.instance.recordServerNetworkError();
+      // No network: the last known answer beats an empty screen.
+      if (fallbackToCache && cached != null) return cached;
+      throw ApiException('network');
+    }
+
+    // 304 Not Modified: the saved copy is current. (Without one — e.g. it was just
+    // cleared — ask again for the full answer instead of returning an empty body.)
+    if (r.statusCode == 304) {
+      MaintenanceController.instance.recordServerSuccess();
+      if (cached != null) return cached;
+      return _call(method, path, body, true, timeout, fallbackToCache);
+    }
+
+    Map<String, dynamic> json;
+    var validJson = true;
+    if (r.body.isEmpty) {
+      json = <String, dynamic>{};
+    } else {
+      try {
+        final decoded = jsonDecode(r.body);
+        if (decoded is Map) {
+          json = Map<String, dynamic>.from(decoded);
+        } else {
+          json = <String, dynamic>{};
+          validJson = false;
+        }
+      } catch (_) {
+        json = <String, dynamic>{};
+        validJson = false;
+      }
+    }
+    if (r.statusCode >= 500) {
+      MaintenanceController.instance.recordServerHttpError(r.statusCode);
+    }
+    if (r.statusCode == 401 && _token != null && callEpoch == _sessionEpoch) {
+      await clearSession(); // session revoked or expired → back to sign-in
+    }
+    if (r.statusCode >= 400) throw ApiException((json['error'] as String?) ?? 'http_${r.statusCode}', json);
+    if (!validJson) {
+      // Captive portal / carrier HTML page posing as 200 OK: never poison JsonCache.
+      if (fallbackToCache && cached != null) return cached;
+      throw ApiException('network');
+    }
+    MaintenanceController.instance.recordServerSuccess(payload: json);
+
+    // Store fresh JSON + ETag for GET responses only if session hasn't changed mid-flight.
+    if (method == 'GET' && !noCache && callEpoch == _sessionEpoch) {
+      await JsonCache.instance.write(path, json, r.headers['etag']);
+    }
+
+    return json;
+  }
+
+  Future<void> _sessionFrom(Map<String, dynamic> r) => _setSession(r['token'] as String, r['user'] as Map<String, dynamic>);
+
+  // ── sign-in
+  static String _cleanHandle(String raw) =>
+      raw.trim().replaceFirst(RegExp(r'^@+'), '').replaceAll(RegExp('[\uFE0E\uFE0F]'), '');
+
+  Future<void> register(String username, String password, String device, {String? displayName}) async {
+    final cleanUser = _cleanHandle(username);
+    final cleanName = displayName?.trim();
+    await _sessionFrom(await _call('POST', '/api/auth/register', {
+      'username': cleanUser,
+      'password': password,
+      if (cleanName != null && cleanName.isNotEmpty) 'display_name': cleanName,
+      'device': device,
+    }));
+  }
+
+  Future<void> login(String login, String password, String device) async {
+    final trimmed = login.trim();
+    final cleanLogin = trimmed.startsWith('@') || !trimmed.contains('@')
+        ? trimmed.replaceFirst(RegExp(r'^@+'), '').replaceAll(RegExp('[\uFE0E\uFE0F]'), '')
+        : trimmed;
+    await _sessionFrom(await _call('POST', '/api/auth/login', {'login': cleanLogin, 'password': password, 'device': device}));
+  }
+
+  /// purpose: "login" (also signs up) or "reset".
+  Future<void> emailStart(String email, String purpose) => _call('POST', '/api/auth/email/start', {'email': email, 'purpose': purpose});
+
+  Future<void> emailVerify(String email, String code, String device) async =>
+      _sessionFrom(await _call('POST', '/api/auth/email/verify', {'email': email, 'code': code, 'device': device}));
+
+  Future<void> resetPassword(String email, String code, String newPassword, String device) async => _sessionFrom(
+      await _call('POST', '/api/auth/password/reset', {'email': email, 'code': code, 'new_password': newPassword, 'device': device}));
+
+  /// Telegram: returns the deep link, the on-screen confirm code and the poll secret.
+  Future<TgAttempt> telegramStart(String device, {bool link = false}) async {
+    final r = link ? await _call('POST', '/api/me/telegram/start') : await _call('POST', '/api/auth/tg/start', {'device': device});
+    return TgAttempt(r['link'] as String, r['confirm'] as String, r['poll'] as String);
+  }
+
+  /// One poll: "pending", "denied", "expired", "telegram_taken" or "ok" (signed in / linked).
+  Future<String> telegramPoll(TgAttempt a) async {
+    final r = await _call('GET', '/api/auth/tg/poll?poll=${Uri.encodeQueryComponent(a.poll)}');
+    final status = r['status'] as String? ?? 'expired';
+    if (status == 'ok') {
+      if (r['token'] != null) {
+        await _sessionFrom(r);
+      } else if (r['user'] != null) {
+        _setUser(r['user'] as Map<String, dynamic>);
+      }
+    }
+    return status;
+  }
+  // ── QR sign-in: this phone is signed in and confirms another device
+  /// The scanned QR only carries a one-time code; the answer is the device
+  /// name (`{"device": ...}`), never the 4-digit confirmation code.
+  Future<Map<String, dynamic>> qrPeek(String code) =>
+      _call('POST', '/api/auth/qr/peek', {'code': code}, true);
+
+  /// The digits must match the other device's screen; 5 wrong tries deny the
+  /// code ("wrong_confirm", then "denied"; "expired" when the TTL ran out).
+  Future<void> qrConfirm(String code, String confirm) =>
+      _call('POST', '/api/auth/qr/confirm', {'code': code, 'confirm': confirm}, true);
+
+  /// The owner doesn't recognize the device.
+  Future<void> qrDeny(String code) => _call('POST', '/api/auth/qr/deny', {'code': code}, true);
+
+  /// One GET (by default without ETag cache for live queries like lyric-hit / wave/state).
+  Future<Map<String, dynamic>> get(String path, {bool noCache = true, Duration timeout = const Duration(seconds: 20)}) =>
+      _call('GET', path, null, noCache, timeout);
+
+  /// One POST without the ETag dance (the smart wave): the server's JSON answer.
+  Future<Map<String, dynamic>> post(String path, Map<String, dynamic> body) =>
+      _call('POST', path, body, true);
+
+  // ── account
+  /// Profile + sessions: {"user", "sessions": [...], "theme_session_id", "mail_available", "telegram_bot"}.
+  Future<Map<String, dynamic>> refreshMe({bool refresh = false}) async {
+    final callEpoch = _sessionEpoch;
+    final r = await _call('GET', '/api/me', null, refresh, const Duration(seconds: 5));
+    if (callEpoch == _sessionEpoch && r['user'] is Map) {
+      _setUser(Map<String, dynamic>.from(r['user'] as Map));
+    }
+    return r;
+  }
+
+  /// Fresh `/api/me` snapshot (user, active sessions, `theme_session_id`).
+  Future<Map<String, dynamic>> me({bool refresh = true}) => refreshMe(refresh: refresh);
+
+  Future<void> updateProfile({String? displayName, String? username}) async {
+    final cleanUser = username == null ? null : _cleanHandle(username);
+    final nextUser = (cleanUser != null && cleanUser.isNotEmpty) ? cleanUser : null;
+    final r = await _call('PATCH', '/api/me', {
+      'display_name': ?displayName,
+      'username': ?nextUser,
+    });
+    _setUser(r['user'] as Map<String, dynamic>);
+  }
+
+  Future<void> setPassword(String? oldPassword, String newPassword) =>
+      _call('POST', '/api/me/password', {'old_password': oldPassword, 'new_password': newPassword});
+
+  Future<void> linkEmailStart(String email) => _call('POST', '/api/me/email/start', {'email': email});
+
+  Future<void> linkEmailVerify(String email, String code) async =>
+      _setUser((await _call('POST', '/api/me/email/verify', {'email': email, 'code': code}))['user'] as Map<String, dynamic>);
+
+  /// method: "email" or "telegram".
+  Future<void> unlink(String method) async => _setUser((await _call('DELETE', '/api/me/link/$method'))['user'] as Map<String, dynamic>);
+
+  Future<void> revokeSession(int id) => _call('DELETE', '/api/me/sessions/$id');
+
+  Future<Map<String, dynamic>> renameSession(int id, String device) =>
+      _call('PATCH', '/api/me/sessions/$id', {'device': device}, true);
+
+  Future<Map<String, dynamic>> putSessionTheme(Map<String, dynamic>? theme) =>
+      _call('PUT', '/api/me/theme', {'theme': theme}, true);
+
+  Future<Map<String, dynamic>> setProfileThemeSource(int? sessionId) =>
+      _call('PUT', '/api/me/profile-theme-source', {'session_id': sessionId}, true);
+
+  Future<void> logout() async {
+    try {
+      await _call('POST', '/api/auth/logout');
+    } catch (_) {}
+    await clearSession();
+  }
+
+  Future<void> deleteStart() => _call('POST', '/api/me/delete/start');
+
+  Future<void> deleteAccount({String? password, String? code}) async {
+    await _call('POST', '/api/me/delete', {'password': password, 'code': code});
+    await clearSession();
+  }
+
+  // ── sync
+  Future<Map<String, dynamic>> syncGet() => _call('GET', '/api/sync', null, true, const Duration(seconds: 5), false);
+
+  /// Returns the new revision; throws ApiException("conflict") with the current
+  /// document in [ApiException.body] when [baseRev] is stale.
+  Future<int> syncPut(String key, String value, int baseRev) async =>
+      (await _call('PUT', '/api/sync/$key', {'value': value, 'base_rev': baseRev}, false, const Duration(seconds: 8)))['rev'] as int;
+
+  /// {"password", "email", "telegram"}: which sign-in methods the server offers.
+  Future<Map<String, dynamic>> authMethods() => _call('GET', '/api/auth/methods', null, false, const Duration(seconds: 5));
+
+  /// A Google ID token for the server's web client id (from /api/auth/methods).
+  Future<String> _googleIdToken(String serverClientId) async {
+    final g = GoogleSignIn.instance;
+    if (!_googleReady) {
+      await g.initialize(serverClientId: serverClientId);
+      _googleReady = true;
+    }
+    try {
+      final acc = await g.authenticate();
+      final token = acc.authentication.idToken;
+      if (token == null) throw ApiException('bad_token');
+      return token;
+    } on GoogleSignInException catch (e) {
+      throw ApiException(e.code == GoogleSignInExceptionCode.canceled ? 'google_cancelled' : 'bad_token');
+    }
+  }
+
+  bool _googleReady = false;
+
+  Future<void> googleSignIn(String serverClientId, String device) async {
+    final token = await _googleIdToken(serverClientId);
+    await _sessionFrom(await _call('POST', '/api/auth/google', {'id_token': token, 'device': device}));
+  }
+
+  Future<void> googleLink(String serverClientId) async {
+    final token = await _googleIdToken(serverClientId);
+    _setUser((await _call('POST', '/api/me/google', {'id_token': token}))['user'] as Map<String, dynamic>);
+  }
+
+  /// Uploads a PNG/JPEG/WebP (≤ 512 KB) as the profile picture.
+  Future<void> uploadAvatar(List<int> bytes) async {
+    final callEpoch = _sessionEpoch;
+    final req = http.Request('PUT', Uri.parse('$apiBase/api/me/avatar'))
+      ..headers['Authorization'] = 'Bearer $_token'
+      ..headers['X-Poly-Client'] = clientId
+      ..bodyBytes = bytes;
+    http.Response r;
+    try {
+      r = await http.Response.fromStream(await _http.send(req).timeout(const Duration(seconds: 30)));
+    } catch (_) {
+      throw ApiException('network');
+    }
+    final json = r.body.isEmpty ? <String, dynamic>{} : jsonDecode(r.body) as Map<String, dynamic>;
+    if (r.statusCode == 401 && callEpoch == _sessionEpoch) await clearSession();
+    if (r.statusCode >= 400) throw ApiException((json['error'] as String?) ?? 'http_${r.statusCode}', json);
+    if (callEpoch == _sessionEpoch && json['user'] is Map) _setUser(json['user'] as Map<String, dynamic>);
+  }
+
+  Future<void> removeAvatar() async => _setUser((await _call('DELETE', '/api/me/avatar'))['user'] as Map<String, dynamic>);
+
+  /// Uploads a wide image (≤ 2 MB) as the profile banner.
+  Future<void> uploadBanner(List<int> bytes) async {
+    final callEpoch = _sessionEpoch;
+    final req = http.Request('PUT', Uri.parse('$apiBase/api/me/banner'))
+      ..headers['Authorization'] = 'Bearer $_token'
+      ..headers['X-Poly-Client'] = clientId
+      ..bodyBytes = bytes;
+    http.Response r;
+    try {
+      r = await http.Response.fromStream(await _http.send(req).timeout(const Duration(seconds: 60)));
+    } catch (_) {
+      throw ApiException('network');
+    }
+    final json = r.body.isEmpty ? <String, dynamic>{} : jsonDecode(r.body) as Map<String, dynamic>;
+    if (r.statusCode == 401 && callEpoch == _sessionEpoch) await clearSession();
+    if (r.statusCode >= 400) throw ApiException((json['error'] as String?) ?? 'http_${r.statusCode}', json);
+    if (callEpoch == _sessionEpoch && json['user'] is Map) _setUser(json['user'] as Map<String, dynamic>);
+  }
+
+  Future<void> removeBanner() async => _setUser((await _call('DELETE', '/api/me/banner'))['user'] as Map<String, dynamic>);
+
+  /// Uploads a square image (≤ 2 MB, server re-encodes ≤ 512×512) for custom tile/playlist covers.
+  Future<String> uploadCover(List<int> bytes) async {
+    final callEpoch = _sessionEpoch;
+    final req = http.Request('PUT', Uri.parse('$apiBase/api/me/cover'))
+      ..headers['Authorization'] = 'Bearer $_token'
+      ..headers['X-Poly-Client'] = clientId
+      ..bodyBytes = bytes;
+    http.Response r;
+    try {
+      r = await http.Response.fromStream(await _http.send(req).timeout(const Duration(seconds: 45)));
+    } catch (_) {
+      throw ApiException('network');
+    }
+    final json = r.body.isEmpty ? <String, dynamic>{} : jsonDecode(r.body) as Map<String, dynamic>;
+    if (r.statusCode == 401 && callEpoch == _sessionEpoch) await clearSession();
+    if (r.statusCode >= 400) throw ApiException((json['error'] as String?) ?? 'http_${r.statusCode}', json);
+    final url = json['url'] as String?;
+    if (url == null || url.isEmpty) throw ApiException('bad_image');
+    return url.startsWith('/') ? '$apiBase$url' : url;
+  }
+
+  /// Short share link (https://music.polyhrome.online/s/<code>) for a track.
+  Future<String> shortLink(String source, String id, String title, String artist, String? artwork) async =>
+      (await _call('POST', '/api/share', {'source': source, 'id': id, 'title': title, 'artist': artist, 'artwork': artwork}))['url']
+          as String;
+
+  /// Share link for one of my playlists (same playlist → same link, refreshed contents).
+  Future<String> sharePlaylist(String localId, String name, List<dynamic> tracks) async =>
+      (await _call('POST', '/api/share/playlist', {
+        'local_id': localId,
+        'name': name,
+        'tracks': [
+          for (final t in tracks)
+            {'source': t.source, 'id': t.id, 'title': t.title, 'artist': t.artist, 'artwork': t.artwork},
+        ],
+      }))['url'] as String;
+
+  /// A shared playlist: {name, owner, tracks: [{source, id, title, artist, artwork}]}.
+  Future<Map<String, dynamic>> playlistLikes(String code) => _call('GET', '/api/share/playlist/${Uri.encodeComponent(code)}/likes', null, true);
+  Future<Map<String, dynamic>> togglePlaylistLike(String code) => _call('POST', '/api/share/playlist/${Uri.encodeComponent(code)}/like');
+  Future<Map<String, dynamic>> sharedPlaylist(String code) => _call('GET', '/api/share/playlist/${Uri.encodeComponent(code)}');
+
+  // ── people & friends
+  Future<void> putProfile(Map<String, dynamic> views) =>
+      _call('PUT', '/api/profile', views, false, const Duration(seconds: 5));
+  Future<Map<String, dynamic>> user(String username, {bool refresh = false, bool fallbackToCache = true}) =>
+      _call('GET', '/api/u/${Uri.encodeComponent(username)}', null, refresh, const Duration(seconds: 5), fallbackToCache);
+  Future<Map<String, dynamic>> searchUsers(String q) =>
+      _call('GET', '/api/users/search?q=${Uri.encodeQueryComponent(q)}', null, false, const Duration(seconds: 5));
+  Future<Map<String, dynamic>> friends({bool fallbackToCache = true}) =>
+      _call('GET', '/api/friends', null, false, const Duration(seconds: 5), fallbackToCache);
+  /// The saved answers of [friends] / [user], without the network (null = none yet).
+  Future<Map<String, dynamic>?> cachedFriends() => JsonCache.instance.read('/api/friends');
+  Future<Map<String, dynamic>?> cachedUser(String username) => JsonCache.instance.read('/api/u/${Uri.encodeComponent(username)}');
+  /// Random likes of a friend, for «Общая волна» (friends only).
+  Future<Map<String, dynamic>> taste(String username) =>
+      _call('GET', '/api/u/${Uri.encodeComponent(username)}/taste', null, true, const Duration(seconds: 5));
+  Future<Map<String, dynamic>> addFriend(String username) => _call('POST', '/api/friends/${Uri.encodeComponent(username)}');
+  Future<Map<String, dynamic>> comments(String username, {int? before, bool refresh = false}) => _call(
+        'GET',
+        '/api/u/${Uri.encodeComponent(username)}/comments${before == null ? '' : '?before=$before'}',
+        null,
+        refresh,
+        const Duration(seconds: 5),
+      );
+  Future<Map<String, dynamic>> postComment(String username, String text) =>
+      _call('POST', '/api/u/${Uri.encodeComponent(username)}/comments', {'text': text});
+  Future<Map<String, dynamic>> deleteComment(int id) => _call('DELETE', '/api/comments/$id');
+  Future<Map<String, dynamic>> toggleCommentLike(int id) => _call('POST', '/api/comments/$id/like');
+  /// I'm here (and playing [track], if any).
+  Future<void> presence(Map<String, dynamic>? track) =>
+      _call('POST', '/api/presence', {'track': track}, false, const Duration(seconds: 5));
+  Future<Map<String, dynamic>> removeFriend(String username) => _call('DELETE', '/api/friends/${Uri.encodeComponent(username)}');
+
+  // ── artist follows
+  Future<Map<String, dynamic>> follows() => _call('GET', '/api/follows', null, false, const Duration(seconds: 5));
+  Future<Map<String, dynamic>> followArtist(String source, String name, {String? avatar}) =>
+      _call('POST', '/api/follows', {'source': source, 'name': name, 'avatar': avatar});
+  Future<Map<String, dynamic>> unfollowArtist(String source, String name) =>
+      _call('DELETE', '/api/follows/${Uri.encodeComponent(source)}/${Uri.encodeComponent(name)}');
+
+  /// The track behind a short link code: {source, id, title, artist, artwork}.
+  Future<Map<String, dynamic>> resolveShort(String code) => _call('GET', '/api/share/${Uri.encodeComponent(code)}');
+
+  // ── «Слушать вместе»
+  Future<Map<String, dynamic>> roomCreate(Map<String, dynamic> start) => _call('POST', '/api/rooms', start);
+  Future<Map<String, dynamic>> roomJoin(String code) => _call('POST', '/api/rooms/${Uri.encodeComponent(code)}/join');
+  /// Long poll: answers when the room's version passes [version] (the server waits ≤ 25 s).
+  Future<Map<String, dynamic>> roomPoll(String code, int version) =>
+      _call('GET', '/api/rooms/${Uri.encodeComponent(code)}?v=$version', null, true, const Duration(seconds: 35));
+  Future<Map<String, dynamic>> roomAction(String code, Map<String, dynamic> body) => _call('POST', '/api/rooms/${Uri.encodeComponent(code)}/action', body);
+  Future<Map<String, dynamic>> roomLeave(String code) => _call('POST', '/api/rooms/${Uri.encodeComponent(code)}/leave');
+  Future<Map<String, dynamic>> roomInvite(String code, String username) =>
+      _call('POST', '/api/rooms/${Uri.encodeComponent(code)}/invite/${Uri.encodeComponent(username)}');
+  Future<Map<String, dynamic>> roomOf(String username) =>
+      _call('GET', '/api/rooms/of/${Uri.encodeComponent(username)}', null, true, const Duration(seconds: 5));
+  Future<Map<String, dynamic>> roomMy() =>
+      _call('GET', '/api/rooms/my', null, true, const Duration(seconds: 5));
+
+  // ── notifications
+  Future<Map<String, dynamic>> notifications({int after = 0}) =>
+      _call('GET', '/api/notifications?after=$after', null, true, const Duration(seconds: 15));
+  Future<Map<String, dynamic>> markNotificationsRead({int? seenId}) =>
+      _call('POST', '/api/notifications/read', {'seen_id': ?seenId}, true, const Duration(seconds: 10));
+  Future<Map<String, dynamic>> getNotifyPrefs() =>
+      _call('GET', '/api/notifications/prefs', null, true, const Duration(seconds: 10));
+  Future<Map<String, dynamic>> putNotifyPrefs(Map<String, dynamic> body) =>
+      _call('PUT', '/api/notifications/prefs', body, true, const Duration(seconds: 10));
+
+  // ── feedback & support tickets
+  Future<int> submitFeedback({
+    required String kind,
+    required String text,
+    String? appVersion,
+    String? device,
+    String? track,
+    String? logs,
+  }) async {
+    final r = await _call(
+      'POST',
+      '/api/feedback/submit',
+      {
+        'kind': kind,
+        'text': text,
+        if (appVersion != null && appVersion.isNotEmpty) 'app_version': appVersion,
+        if (device != null && device.isNotEmpty) 'device': device,
+        if (track != null && track.isNotEmpty) 'track': track,
+        if (logs != null && logs.isNotEmpty) 'logs': logs,
+      },
+      true,
+      const Duration(seconds: 15),
+      false,
+    );
+    return (r['ticket_id'] as num?)?.toInt() ?? (r['id'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<String> createFeedbackContext({
+    required String kind,
+    String? appVersion,
+    String? device,
+    String? track,
+    String? logs,
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    final r = await _call(
+      'POST',
+      '/api/feedback/context',
+      {
+        'kind': kind,
+        if (appVersion != null && appVersion.isNotEmpty) 'app_version': appVersion,
+        if (device != null && device.isNotEmpty) 'device': device,
+        if (track != null && track.isNotEmpty) 'track': track,
+        if (logs != null && logs.isNotEmpty) 'logs': logs,
+      },
+      true,
+      timeout,
+      false,
+    );
+    final link = (r['link'] as String?)?.trim() ?? '';
+    if (link.startsWith('https://t.me/')) return link;
+    return 'https://t.me/Poly_Music_UPD_bot';
+  }
+
+  Future<List<Map<String, dynamic>>> myFeedbackTickets() async {
+    final r = await _call('GET', '/api/feedback/my', null, true, const Duration(seconds: 12), false);
+    final raw = r['tickets'];
+    if (raw is! List) return const <Map<String, dynamic>>[];
+    return [
+      for (final item in raw)
+        if (item is Map) Map<String, dynamic>.from(item),
+    ];
+  }
+
+  // ── music import server fallback (helps when Spotify/etc. geo-blocks client IP)
+  Future<Map<String, dynamic>> importFetchServer(String link) => _call(
+        'POST',
+        '/api/music/import/fetch',
+        {'link': link},
+        true,
+        const Duration(seconds: 25),
+        false,
+      );
+
+  // ── custom curated albums & verified artist discography
+  Future<Map<String, dynamic>> resolveCustomAlbum({
+    required String artist,
+    required String title,
+    String? source,
+    String? id,
+    Duration timeout = const Duration(milliseconds: 2400),
+  }) {
+    final path = Uri(
+      path: '/api/albums/resolve',
+      queryParameters: {
+        if (artist.trim().isNotEmpty) 'artist': artist.trim(),
+        if (title.trim().isNotEmpty) 'title': title.trim(),
+        if (source != null && source.trim().isNotEmpty) 'source': source.trim(),
+        if (id != null && id.trim().isNotEmpty) 'id': id.trim(),
+      },
+    ).toString();
+    return _call('GET', path, null, true, timeout, false);
+  }
+
+  Future<Map<String, dynamic>> artistAlbums(
+    String artist, {
+    Duration timeout = const Duration(milliseconds: 3500),
+  }) {
+    final path = Uri(
+      path: '/api/albums/artist',
+      queryParameters: {'artist': artist.trim()},
+    ).toString();
+    return _call('GET', path, null, false, timeout, true);
+  }
+
+  Future<Map<String, dynamic>> customAlbumById(
+    String id, {
+    Duration timeout = const Duration(seconds: 4),
+  }) =>
+      _call(
+        'GET',
+        '/api/albums/${Uri.encodeComponent(id.trim())}',
+        null,
+        false,
+        timeout,
+        true,
+      );
+
+  // ── server status & maintenance banner
+  Future<Map<String, dynamic>> serverStatus() => _call(
+        'GET',
+        '/api/app/status',
+        null,
+        true,
+        const Duration(seconds: 6),
+        false,
+      );
+
+  // ── updates
+  /// {"version_code", "version_name", "notes", "url"} of the latest release.
+  Future<Map<String, dynamic>> latestRelease() => _call('GET', '/api/app/version', null, true);
+}
+
+class TgAttempt {
+  TgAttempt(this.link, this.confirm, this.poll);
+  final String link;
+  final String confirm;
+  final String poll;
+}
+
+/// Last good answers of GET endpoints, per account, on disk.
+///
+/// Used three ways: as `If-None-Match` (a 304 means «still the same»), as the
+/// answer when there's no network, and by screens that show the saved copy
+/// instantly while the fresh one loads ([Api.cached]). Cleared on sign-out.
+class JsonCache {
+  JsonCache._();
+  static final instance = JsonCache._();
+  Future<Directory>? _dir;
+  final Map<String, Map<String, dynamic>> _memBody = {};
+  final Map<String, String> _memEtag = {};
+
+  Future<Directory> _ensureDir() => _dir ??= () async {
+        Directory base;
+        try {
+          base = await getApplicationSupportDirectory();
+        } catch (_) {
+          base = Directory.systemTemp;
+        }
+        final dir = Directory('${base.path}/poly_json_cache');
+        await dir.create(recursive: true);
+        return dir;
+      }();
+
+  /// File name for [path] of the signed-in account (never another account's copy).
+  String _key(String path) {
+    final scoped = '${Api.instance.account.value?.id ?? 0}|$path';
+    var h = 0xcbf29ce484222325;
+    for (final b in scoped.codeUnits) {
+      h ^= b;
+      h = (h * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF;
+    }
+    return h.toUnsigned(64).toRadixString(16);
+  }
+
+  Future<Map<String, dynamic>?> read(String path) async {
+    if (kIsWeb) return _memBody[_key(path)];
+    try {
+      final file = File('${(await _ensureDir()).path}/${_key(path)}');
+      if (!await file.exists()) return null;
+      return jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> readEtag(String path) async {
+    if (kIsWeb) return _memEtag[_key(path)];
+    try {
+      final f = File('${(await _ensureDir()).path}/${_key(path)}.etag');
+      if (await f.exists()) return await f.readAsString();
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> write(String path, Map<String, dynamic> body, String? etag) async {
+    if (kIsWeb) {
+      final name = _key(path);
+      _memBody[name] = body;
+      if (etag != null) {
+        _memEtag[name] = etag;
+      } else {
+        _memEtag.remove(name);
+      }
+      return;
+    }
+    try {
+      final dir = await _ensureDir();
+      final name = _key(path);
+      await File('${dir.path}/$name').writeAsString(jsonEncode(body));
+      final e = File('${dir.path}/$name.etag');
+      if (etag != null) {
+        await e.writeAsString(etag);
+      } else if (await e.exists()) {
+        await e.delete();
+      }
+    } catch (_) {}
+  }
+
+  /// Sign-out: nothing of this account stays on the phone.
+  Future<void> clear() async {
+    _memBody.clear();
+    _memEtag.clear();
+    if (kIsWeb) return;
+    try {
+      final dir = await _ensureDir();
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (_) {}
+    _dir = null;
+  }
+}

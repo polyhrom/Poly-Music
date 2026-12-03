@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches scheme.surface of the dark violet theme (theme.dart). -->
+    <color name="launch_bg">#130F1E</color>
+</resources>

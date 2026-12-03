@@ -1,0 +1,1630 @@
+// In-app updates for Android, Windows and Linux (AppImage + .deb), plus
+// optional background auto-update («Автообновление в фоне»).
+//
+// Downloads go through a tunnel that can stall or drop long transfers, so every
+// artifact is fetched in 1 MB HTTP Range chunks with per-chunk timeouts and
+// retries, verified against the server's SHA-256, and installed directly inside
+// the app without opening a browser.
+import 'dart:async';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart'
+    show
+        ChangeNotifier,
+        TargetPlatform,
+        ValueNotifier,
+        defaultTargetPlatform,
+        kIsWeb,
+        visibleForTesting;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'api.dart';
+import 'desktop/win_platform_service.dart' show WinPlatformService;
+import 'i18n.dart';
+import 'src/rust/api/library.dart' show getSetting, setSetting;
+import 'src/rust/api/update.dart' show applyApkPatch;
+
+const _install = MethodChannel('poly/install');
+const _installEvents = EventChannel('poly/install_events');
+const _chunk = 1 << 20;
+const _chunkTimeout = Duration(seconds: 20);
+const _tries = 6;
+const _maxUpdateBytes = 180 * 1024 * 1024;
+const _autoUpdateKey = 'auto_update';
+
+/// Default retry count for atomic Windows launcher replacement (12 × 250 ms = ~3 s)
+/// to ride out transient Windows Defender / Explorer file locks.
+const int kWindowsLauncherReplaceAttempts = 12;
+const Duration kWindowsLauncherReplaceRetryDelay = Duration(milliseconds: 250);
+
+/// Immutable launch specification for Windows zero-shell native relaunch.
+class WindowsRelaunchSpec {
+  const WindowsRelaunchSpec({
+    required this.executable,
+    required this.arguments,
+    required this.workingDirectory,
+    required this.environment,
+  });
+
+  final String executable;
+  final List<String> arguments;
+  final String workingDirectory;
+  final Map<String, String> environment;
+}
+
+/// Builds the direct native relaunch parameters for Windows (no shell wrapper).
+WindowsRelaunchSpec buildWindowsRelaunchSpec(
+  String executablePath, {
+  int? waitPid,
+}) {
+  final currentPid = waitPid ?? pid;
+  return WindowsRelaunchSpec(
+    executable: executablePath,
+    arguments: const <String>[],
+    workingDirectory: File(executablePath).parent.path,
+    environment: <String, String>{
+      'POLY_WAIT_PID': '$currentPid',
+    },
+  );
+}
+
+Future<void> _deleteQuietly(File file) async {
+  try {
+    if (await file.exists()) await file.delete();
+  } catch (_) {}
+}
+
+/// Atomically swaps [launcherPath] with [downloaded] via `.poly-new` / `.poly-old`
+/// staging, retrying against transient antivirus or Explorer file locks.
+Future<bool> replaceWindowsLauncherFile(
+  File downloaded,
+  String launcherPath, {
+  int maxAttempts = kWindowsLauncherReplaceAttempts,
+  Duration retryDelay = kWindowsLauncherReplaceRetryDelay,
+}) async {
+  final target = File(launcherPath);
+  if (!target.existsSync()) return false;
+  final tmpNew = File('$launcherPath.poly-new');
+  final backupOld = File('$launcherPath.poly-old');
+  try {
+    await downloaded.copy(tmpNew.path);
+    for (var attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        if (backupOld.existsSync()) {
+          await backupOld.delete();
+        }
+        await target.rename(backupOld.path);
+        try {
+          await tmpNew.rename(target.path);
+        } catch (_) {
+          if (backupOld.existsSync() && !target.existsSync()) {
+            await backupOld.rename(target.path);
+          }
+          rethrow;
+        }
+        unawaited(_deleteQuietly(backupOld));
+        return true;
+      } catch (_) {
+        if (attempt + 1 < maxAttempts) {
+          await Future.delayed(retryDelay);
+        }
+      }
+    }
+  } catch (_) {}
+  await _deleteQuietly(tmpNew);
+  return false;
+}
+
+bool get _inWidgetTest =>
+    WidgetsBinding.instance.runtimeType.toString().contains('Test');
+
+/// Whether background auto-update («Автообновление в фоне») is enabled.
+final ValueNotifier<bool> autoUpdateOn = ValueNotifier<bool>(false);
+
+Future<void> loadAutoUpdateSetting() async {
+  if (kIsWeb) return;
+  try {
+    autoUpdateOn.value = (await getSetting(key: _autoUpdateKey)) == '1';
+  } catch (_) {}
+}
+
+Future<void> setAutoUpdateEnabled(bool enabled) async {
+  autoUpdateOn.value = enabled;
+  if (!kIsWeb) {
+    try {
+      await setSetting(key: _autoUpdateKey, value: enabled ? '1' : '0');
+    } catch (_) {}
+  }
+  if (enabled && !kIsWeb && !_inWidgetTest) {
+    unawaited(
+      AppUpdater.instance.checkForUpdates(
+        silent: true,
+        allowBackgroundDownload: true,
+      ),
+    );
+  }
+}
+
+/// Extracts the plain build number from the server's `version_code` (`2000 + build`),
+/// without `% 1000` so builds >= 1000 continue monotonically.
+int remoteAppBuild(int versionCode) =>
+    versionCode >= 2000 ? versionCode - 2000 : versionCode;
+
+/// Extracts the plain build number from `PackageInfo.buildNumber`, stripping Flutter's
+/// `--split-per-abi` offset (`1000 * ABI_VERSION`) without wrapping at build 1000.
+int localAppBuild(String buildNumber) {
+  final code = int.tryParse(buildNumber) ?? 0;
+  if (kIsWeb || code < 1000) return code;
+  final v = Platform.version.toLowerCase();
+  if (v.contains('x64') && code >= 4000) return code - 4000;
+  if ((v.contains('ia32') || v.contains('x86')) && code >= 3000) return code - 3000;
+  if (v.contains('arm64') && code >= 2000) return code - 2000;
+  if (v.contains('arm') && code >= 1000) return code - 1000;
+  return code >= 2000 ? code - 2000 : code;
+}
+
+/// Validates that an update download path stays strictly on [apiBase] (`/...` without `//`,
+/// or an explicit URL with the exact same scheme, host and port as [apiBase]).
+Uri? resolveSafeUpdateUri(String? raw) {
+  if (raw == null || raw.isEmpty) return null;
+  final base = Uri.parse(apiBase);
+  Uri? u;
+  if (raw.startsWith('/')) {
+    if (raw.startsWith('//')) return null;
+    u = base.resolve(raw);
+  } else {
+    u = Uri.tryParse(raw);
+  }
+  if (u == null ||
+      u.scheme != base.scheme ||
+      u.host.toLowerCase() != base.host.toLowerCase() ||
+      u.port != base.port) {
+    return null;
+  }
+  return u;
+}
+
+bool get isRunningLinuxAppImage =>
+    !kIsWeb &&
+    defaultTargetPlatform == TargetPlatform.linux &&
+    (Platform.environment['APPIMAGE'] ?? '').trim().isNotEmpty;
+
+enum UpdateArtifactKind {
+  androidApk,
+  windowsExe,
+  linuxAppImage,
+  linuxDeb,
+}
+
+class ResolvedPlatformRelease {
+  const ResolvedPlatformRelease({
+    required this.versionCode,
+    required this.versionName,
+    required this.notes,
+    required this.url,
+    required this.sha256,
+    required this.channel,
+    required this.kind,
+    this.patches = const <String, dynamic>{},
+  });
+
+  final int versionCode;
+  final String versionName;
+  final String notes;
+  final String url;
+  final String sha256;
+  final String channel;
+  final UpdateArtifactKind kind;
+  final Map<String, dynamic> patches;
+
+  int get buildNumber => remoteAppBuild(versionCode);
+
+  bool get hasValidSha256 =>
+      sha256.length == 64 && RegExp(r'^[0-9a-f]{64}$').hasMatch(sha256);
+
+  Map<String, dynamic> toLegacyAndroidMap() => <String, dynamic>{
+        'version_code': versionCode,
+        'version_name': versionName,
+        'notes': notes.isEmpty ? null : notes,
+        'url': url,
+        'sha256': sha256,
+        'channel': channel,
+        'patches': patches,
+      };
+}
+
+/// Extracts the exact release entry for the current (or overridden) OS from
+/// `/api/app/version`. Never mixes Android's top-level release into Windows/Linux.
+ResolvedPlatformRelease? resolvePlatformRelease(
+  Map<String, dynamic> raw, {
+  TargetPlatform? platformOverride,
+  bool? isAppImageOverride,
+}) {
+  if (kIsWeb && platformOverride == null) return null;
+  final platform = platformOverride ?? defaultTargetPlatform;
+
+  if (platform == TargetPlatform.android) {
+    final code = (raw['version_code'] as num?)?.toInt() ?? 0;
+    final url = (raw['url'] ?? '').toString().trim();
+    if (code <= 0 || resolveSafeUpdateUri(url) == null) return null;
+    final patchesRaw = raw['patches'];
+    return ResolvedPlatformRelease(
+      versionCode: code,
+      versionName: (raw['version_name'] ?? '').toString().trim(),
+      notes: (raw['notes'] ?? '').toString().trim(),
+      url: url,
+      sha256: (raw['sha256'] ?? '').toString().trim().toLowerCase(),
+      channel: (raw['channel'] ?? 'stable').toString().trim(),
+      kind: UpdateArtifactKind.androidApk,
+      patches: patchesRaw is Map
+          ? Map<String, dynamic>.from(patchesRaw)
+          : const <String, dynamic>{},
+    );
+  }
+
+  if (platform == TargetPlatform.windows) {
+    final winRaw = raw['windows'];
+    if (winRaw is! Map) return null;
+    final win = Map<String, dynamic>.from(winRaw);
+    final code = (win['version_code'] as num?)?.toInt() ?? 0;
+    final url = (win['url'] ?? raw['windows_url'] ?? '').toString().trim();
+    if (code <= 0 || resolveSafeUpdateUri(url) == null) return null;
+    return ResolvedPlatformRelease(
+      versionCode: code,
+      versionName: (win['version_name'] ?? '').toString().trim(),
+      notes: (win['notes'] ?? '').toString().trim(),
+      url: url,
+      sha256: (win['sha256'] ?? '').toString().trim().toLowerCase(),
+      channel: (win['channel'] ?? 'stable').toString().trim(),
+      kind: UpdateArtifactKind.windowsExe,
+    );
+  }
+
+  if (platform == TargetPlatform.linux) {
+    final linRaw = raw['linux'];
+    if (linRaw is! Map) return null;
+    final lin = Map<String, dynamic>.from(linRaw);
+    final code = (lin['version_code'] as num?)?.toInt() ?? 0;
+    if (code <= 0) return null;
+    final wantAppImage = isAppImageOverride ?? isRunningLinuxAppImage;
+    final debUrl =
+        (lin['deb_url'] ?? raw['linux_deb_url'] ?? '').toString().trim();
+    final debSha = (lin['deb_sha256'] ?? '').toString().trim().toLowerCase();
+    final appUrl = (lin['appimage_url'] ??
+            raw['linux_appimage_url'] ??
+            lin['url'] ??
+            raw['linux_url'] ??
+            '')
+        .toString()
+        .trim();
+    final appSha = (lin['appimage_sha256'] ?? lin['sha256'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+
+    final useAppImage = wantAppImage || debUrl.isEmpty;
+    final url = useAppImage ? appUrl : debUrl;
+    final sha = useAppImage ? appSha : debSha;
+    if (resolveSafeUpdateUri(url) == null) return null;
+    return ResolvedPlatformRelease(
+      versionCode: code,
+      versionName: (lin['version_name'] ?? '').toString().trim(),
+      notes: (lin['notes'] ?? '').toString().trim(),
+      url: url,
+      sha256: sha,
+      channel: (lin['channel'] ?? 'stable').toString().trim(),
+      kind: useAppImage
+          ? UpdateArtifactKind.linuxAppImage
+          : UpdateArtifactKind.linuxDeb,
+    );
+  }
+
+  return null;
+}
+
+enum _LinuxSudoOutcome {
+  success,
+  cancelled,
+  wrongPassword,
+  unavailable,
+}
+
+enum UpdateStage {
+  idle,
+  checking,
+  downloading,
+  verifying,
+  installing,
+  readyToInstall,
+  readyToRestart,
+  error,
+}
+
+/// Shared singleton controller managing update checks, in-app downloads,
+/// SHA-256 verification, in-place installation, and background auto-update.
+class AppUpdater extends ChangeNotifier {
+  AppUpdater._();
+  static final AppUpdater instance = AppUpdater._();
+
+  UpdateStage stage = UpdateStage.idle;
+  ResolvedPlatformRelease? available;
+  double? progress; // null = hidden, 0 = indeterminate, 0..1 = determinate
+  String? status;
+  String? errorMessage;
+  bool checkedOnce = false;
+  bool checkFailed = false;
+
+  /// Optional callback invoked when a background auto-update finishes
+  /// downloading (or swapping in place) so `notifications.dart` can post an OS
+  /// notification without circular imports.
+  void Function(ResolvedPlatformRelease release, {required bool installedInPlace})?
+      onBackgroundUpdateReady;
+
+  /// Optional hook invoked right before terminating the current process during
+  /// an in-app update relaunch.
+  Future<void> Function()? onBeforeRelaunchExit;
+
+  @visibleForTesting
+  Future<void> Function(WindowsRelaunchSpec spec)? debugWindowsProcessStarter;
+
+  @visibleForTesting
+  Future<void> Function()? debugWindowsQuitApp;
+
+  @visibleForTesting
+  Duration? debugWindowsRelaunchExitDelay;
+
+  @visibleForTesting
+  void Function(int code)? debugExitProcess;
+
+  @visibleForTesting
+  void debugSetRelaunchExePath(String? path) {
+    _relaunchExePath = path;
+  }
+
+  @visibleForTesting
+  void debugResetRelaunchHooks() {
+    onBeforeRelaunchExit = null;
+    debugWindowsProcessStarter = null;
+    debugWindowsQuitApp = null;
+    debugWindowsRelaunchExitDelay = null;
+    debugExitProcess = null;
+    _relaunchExePath = null;
+    stage = UpdateStage.idle;
+    progress = null;
+    status = null;
+    errorMessage = null;
+  }
+
+  String? _stagedPath;
+  String? _stagedSha256;
+  String? _relaunchExePath;
+  bool _cancelled = false;
+  bool _inFlight = false;
+  bool _androidBgDownloading = false;
+  bool floatingDismissed = false;
+  StreamSubscription<dynamic>? _androidBgSub;
+  Timer? _startupTimer;
+  Timer? _periodicTimer;
+
+  bool get isBusy =>
+      _androidBgDownloading ||
+      stage == UpdateStage.checking ||
+      stage == UpdateStage.downloading ||
+      stage == UpdateStage.verifying ||
+      stage == UpdateStage.installing;
+
+  bool get hasUpdate => available != null;
+
+  bool get isReadyToRestart =>
+      stage == UpdateStage.readyToRestart && _relaunchExePath != null;
+
+  bool get isReadyToInstall =>
+      stage == UpdateStage.readyToInstall && _stagedPath != null;
+
+  void dismissFloatingBar() {
+    if (floatingDismissed) return;
+    floatingDismissed = true;
+    notifyListeners();
+  }
+
+  void _ensureAndroidBgStream() {
+    if (kIsWeb || _inWidgetTest || defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    if (_androidBgSub != null) return;
+    try {
+      _androidBgSub = _installEvents.receiveBroadcastStream().listen(
+        _onAndroidBgEvent,
+        onError: (_) {},
+      );
+    } catch (_) {}
+  }
+
+  Future<void> syncAndroidBackgroundDownload() async {
+    if (kIsWeb || _inWidgetTest || defaultTargetPlatform != TargetPlatform.android) {
+      return;
+    }
+    _ensureAndroidBgStream();
+    try {
+      final snap = await _install.invokeMethod<dynamic>('getBackgroundDownloadState');
+      if (snap != null) {
+        _onAndroidBgEvent(snap);
+      }
+    } catch (_) {}
+  }
+
+  void _onAndroidBgEvent(dynamic raw) {
+    if (raw is! Map) return;
+    final state = (raw['state'] ?? '').toString();
+    final ver = (raw['versionName'] ?? available?.versionName ?? '').toString().trim();
+    switch (state) {
+      case 'downloading':
+        _androidBgDownloading = true;
+        floatingDismissed = false;
+        stage = UpdateStage.downloading;
+        errorMessage = null;
+        final p = (raw['progress'] as num?)?.toDouble();
+        progress = p != null ? p.clamp(0.0, 1.0) : 0.0;
+        if (raw['retrying'] == true) {
+          status = tr('Связь оборвалась, пробую ещё раз…');
+        } else if (progress != null && progress! > 0) {
+          status = tr('Скачиваю… {p}%').replaceAll('{p}', '${(progress! * 100).round()}');
+        } else {
+          status = tr('Скачиваю…');
+        }
+        notifyListeners();
+      case 'verifying':
+        _androidBgDownloading = true;
+        floatingDismissed = false;
+        stage = UpdateStage.verifying;
+        progress = null;
+        status = tr('Проверяю файл…');
+        notifyListeners();
+      case 'ready':
+        _androidBgDownloading = false;
+        floatingDismissed = false;
+        final path = (raw['path'] ?? '').toString().trim();
+        final sha = (raw['sha256'] ?? available?.sha256 ?? '').toString().trim().toLowerCase();
+        if (path.isNotEmpty) {
+          _stagedPath = path;
+          if (sha.isNotEmpty) _stagedSha256 = sha;
+          stage = UpdateStage.readyToInstall;
+          progress = null;
+          errorMessage = null;
+          status = ver.isNotEmpty
+              ? tr('Обновление {v} загружено').replaceAll('{v}', ver)
+              : tr('Обновление загружено');
+          notifyListeners();
+        }
+      case 'cancelled':
+        _androidBgDownloading = false;
+        stage = UpdateStage.idle;
+        progress = null;
+        status = available != null && available!.versionName.isNotEmpty
+            ? '${tr('Доступна версия')} ${available!.versionName}'
+            : null;
+        notifyListeners();
+      case 'error':
+        _androidBgDownloading = false;
+        final msg = (raw['message'] ?? '').toString().trim();
+        _fail(msg.isNotEmpty ? msg : tr('Не удалось скачать обновление'));
+    }
+  }
+
+  Future<bool> installReadyAndroidUpdate() async {
+    final path = _stagedPath;
+    if (path == null || path.isEmpty) return false;
+    try {
+      final can = await _install.invokeMethod<bool>('canInstall') ?? true;
+      if (!can) {
+        status = tr('Разреши приложению устанавливать обновления и нажми ещё раз');
+        notifyListeners();
+        await _install.invokeMethod('askPermission');
+        return false;
+      }
+      stage = UpdateStage.installing;
+      progress = null;
+      status = tr('Подтверди установку в окне Android');
+      notifyListeners();
+      await _install.invokeMethod('install', {'path': path});
+      stage = UpdateStage.readyToInstall;
+      notifyListeners();
+      return true;
+    } catch (_) {
+      _fail(tr('Не удалось установить обновление'));
+      return false;
+    }
+  }
+
+  void startAutoCheckLoop() {
+    if (kIsWeb || _inWidgetTest) return;
+    _ensureAndroidBgStream();
+    unawaited(syncAndroidBackgroundDownload());
+    _startupTimer?.cancel();
+    _periodicTimer?.cancel();
+    _startupTimer = Timer(const Duration(seconds: 8), () {
+      unawaited(
+        checkForUpdates(
+          silent: true,
+          allowBackgroundDownload: autoUpdateOn.value,
+        ),
+      );
+    });
+    _periodicTimer = Timer.periodic(const Duration(minutes: 30), (_) {
+      unawaited(
+        checkForUpdates(
+          silent: true,
+          allowBackgroundDownload: autoUpdateOn.value,
+        ),
+      );
+    });
+  }
+
+  void cancel() {
+    if (_androidBgDownloading) {
+      _androidBgDownloading = false;
+      unawaited(_install.invokeMethod<void>('cancelBackgroundDownload').catchError((_) {}));
+    }
+    if (stage != UpdateStage.downloading && stage != UpdateStage.verifying) {
+      return;
+    }
+    _cancelled = true;
+    progress = null;
+    status = available != null
+        ? '${tr('Доступна версия')} ${available!.versionName}'
+        : null;
+    stage = UpdateStage.idle;
+    notifyListeners();
+  }
+
+  Future<ResolvedPlatformRelease?> checkForUpdates({
+    bool silent = false,
+    bool allowBackgroundDownload = false,
+  }) async {
+    if (kIsWeb || _inWidgetTest) return null;
+    if (_inFlight) return available;
+    checkFailed = false;
+    if (!silent) {
+      stage = UpdateStage.checking;
+      progress = null;
+      errorMessage = null;
+      status = tr('Проверяю обновления…');
+      notifyListeners();
+    }
+    try {
+      final info = await PackageInfo.fromPlatform();
+      Map<String, dynamic> raw;
+      try {
+        raw = await Api.instance.latestRelease();
+      } catch (_) {
+        await Future.delayed(const Duration(seconds: 2));
+        raw = await Api.instance.latestRelease();
+      }
+      final rel = resolvePlatformRelease(raw);
+      final curBuild = localAppBuild(info.buildNumber);
+      checkedOnce = true;
+
+      if (rel != null && rel.buildNumber > curBuild) {
+        final sameAsApplied =
+            stage == UpdateStage.readyToRestart && _stagedSha256 == rel.sha256;
+        available = rel;
+        if (!sameAsApplied) {
+          final existing = await _findVerifiedStagedFile(rel);
+          if (existing != null) {
+            _stagedPath = existing.path;
+            _stagedSha256 = rel.sha256;
+            stage = UpdateStage.readyToInstall;
+            progress = null;
+            errorMessage = null;
+            status = tr('Обновление {v} загружено')
+                .replaceAll('{v}', rel.versionName);
+          } else {
+            stage = UpdateStage.idle;
+            progress = null;
+            errorMessage = null;
+            status = rel.versionName.isNotEmpty
+                ? '${tr('Доступна версия')} ${rel.versionName}'
+                : tr('Доступно обновление');
+          }
+        }
+        notifyListeners();
+
+        if (allowBackgroundDownload &&
+            autoUpdateOn.value &&
+            stage == UpdateStage.idle) {
+          unawaited(downloadAndApply(rel, background: true));
+        }
+        return rel;
+      }
+
+      // Already up to date.
+      available = null;
+      _stagedPath = null;
+      _stagedSha256 = null;
+      _relaunchExePath = null;
+      stage = UpdateStage.idle;
+      progress = null;
+      errorMessage = null;
+      status = silent ? null : tr('Установлена актуальная версия');
+      notifyListeners();
+      unawaited(_cleanupStaleUpdates());
+      return null;
+    } catch (_) {
+      checkFailed = true;
+      if (!silent) {
+        stage = UpdateStage.error;
+        progress = null;
+        errorMessage = tr('Не удалось проверить обновления');
+        status = errorMessage;
+        notifyListeners();
+      }
+      return available;
+    }
+  }
+
+  Future<bool> downloadAndApply(
+    ResolvedPlatformRelease rel, {
+    bool background = false,
+  }) async {
+    if (kIsWeb || _inWidgetTest) return false;
+    if (stage == UpdateStage.readyToRestart &&
+        _relaunchExePath != null &&
+        _stagedSha256 == rel.sha256) {
+      if (!background) {
+        await relaunchUpdatedApp();
+      }
+      return true;
+    }
+    if (_inFlight || _androidBgDownloading) return false;
+
+    // On Android manual tap, verify install permission before downloading.
+    if (!background && rel.kind == UpdateArtifactKind.androidApk) {
+      try {
+        final can = await _install.invokeMethod<bool>('canInstall') ?? true;
+        if (!can) {
+          status = tr('Разреши приложению устанавливать обновления и нажми ещё раз');
+          notifyListeners();
+          await _install.invokeMethod('askPermission');
+          return false;
+        }
+      } catch (_) {}
+    }
+
+    final fullUri = resolveSafeUpdateUri(rel.url);
+    if (fullUri == null || !rel.hasValidSha256) {
+      if (!background) {
+        _fail(tr('Не удалось скачать обновление'));
+      }
+      return false;
+    }
+
+    // Android: delegate fresh downloads to the native Foreground Service
+    // (`OtaDownloadService`) so leaving Settings or switching apps never
+    // interrupts or drops the transfer.
+    if (rel.kind == UpdateArtifactKind.androidApk) {
+      final existing = await _findVerifiedStagedFile(rel);
+      if (existing != null) {
+        available = rel;
+        _stagedPath = existing.path;
+        _stagedSha256 = rel.sha256;
+        return await _applyArtifact(rel, existing, background: background);
+      }
+      _ensureAndroidBgStream();
+      try {
+        final sendAuth =
+            rel.channel == 'beta' && !fullUri.queryParameters.containsKey('t');
+        final started = await _install.invokeMethod<bool>(
+          'startBackgroundDownload',
+          {
+            'url': fullUri.toString(),
+            'sha256': rel.sha256,
+            'versionName': rel.versionName,
+            'fileName': _artifactFileName(rel),
+            'authHeader': sendAuth ? Api.instance.authHeaders['Authorization'] : null,
+          },
+        );
+        if (started == true) {
+          available = rel;
+          errorMessage = null;
+          floatingDismissed = false;
+          _androidBgDownloading = true;
+          stage = UpdateStage.downloading;
+          progress = 0;
+          status = tr('Скачиваю в фоне…');
+          notifyListeners();
+          return true;
+        }
+      } catch (_) {
+        // Fallback to in-isolate Dart download if native service is unavailable.
+      }
+    }
+
+    _inFlight = true;
+    _cancelled = false;
+    available = rel;
+    errorMessage = null;
+
+    try {
+      // Reuse already downloaded & verified artifact if present on disk.
+      File? file = await _findVerifiedStagedFile(rel);
+
+      if (file == null) {
+        stage = UpdateStage.downloading;
+        progress = 0;
+        status = tr('Скачиваю…');
+        notifyListeners();
+
+        final sendAuth =
+            rel.channel == 'beta' && !fullUri.queryParameters.containsKey('t');
+        final fileName = _artifactFileName(rel);
+
+        if (rel.kind == UpdateArtifactKind.androidApk) {
+          file = await _viaPatch(rel, sendAuth: sendAuth) ??
+              await _download(fullUri, fileName, sendAuth: sendAuth);
+        } else {
+          file = await _download(fullUri, fileName, sendAuth: sendAuth);
+        }
+
+        if (_cancelled) {
+          await _safeDelete(file);
+          return false;
+        }
+
+        stage = UpdateStage.verifying;
+        progress = null;
+        status = tr('Проверяю файл…');
+        notifyListeners();
+
+        final got = await _sha256File(file);
+        if (got != rel.sha256) {
+          await _safeDelete(file);
+          if (!background) {
+            _fail(tr('Файл повреждён при загрузке, попробуй ещё раз'));
+          } else {
+            stage = UpdateStage.idle;
+            status = null;
+            notifyListeners();
+          }
+          return false;
+        }
+      }
+
+      _stagedPath = file.path;
+      _stagedSha256 = rel.sha256;
+
+      return await _applyArtifact(rel, file, background: background);
+    } catch (_) {
+      if (!_cancelled) {
+        if (!background) {
+          _fail(tr('Не удалось скачать обновление'));
+        } else {
+          stage = UpdateStage.idle;
+          progress = null;
+          status = rel.versionName.isNotEmpty
+              ? '${tr('Доступна версия')} ${rel.versionName}'
+              : null;
+          notifyListeners();
+        }
+      }
+      return false;
+    } finally {
+      _inFlight = false;
+    }
+  }
+
+  Future<bool> _applyArtifact(
+    ResolvedPlatformRelease rel,
+    File file, {
+    required bool background,
+  }) async {
+    switch (rel.kind) {
+      case UpdateArtifactKind.androidApk:
+        if (background) {
+          stage = UpdateStage.readyToInstall;
+          progress = null;
+          status = tr('Обновление {v} загружено')
+              .replaceAll('{v}', rel.versionName);
+          notifyListeners();
+          onBackgroundUpdateReady?.call(rel, installedInPlace: false);
+          return true;
+        }
+        stage = UpdateStage.installing;
+        progress = null;
+        status = tr('Подтверди установку в окне Android');
+        notifyListeners();
+        await _install.invokeMethod('install', {'path': file.path});
+        // Keep readyToInstall so cancelling Android's prompt doesn't re-download.
+        stage = UpdateStage.readyToInstall;
+        notifyListeners();
+        return true;
+
+      case UpdateArtifactKind.windowsExe:
+        final launcher = (Platform.environment['POLY_LAUNCHER_EXE'] ?? '').trim();
+        var swappedInPlace = false;
+        if (launcher.isNotEmpty) {
+          swappedInPlace = await _replaceWindowsLauncher(file, launcher);
+        }
+        if (swappedInPlace) {
+          await _safeDelete(file);
+          _stagedPath = null;
+          _relaunchExePath = launcher;
+        } else {
+          _relaunchExePath = file.path;
+        }
+
+        if (background) {
+          stage = UpdateStage.readyToRestart;
+          progress = null;
+          status = tr('Обновление {v} готово — перезапустите приложение')
+              .replaceAll('{v}', rel.versionName);
+          notifyListeners();
+          onBackgroundUpdateReady?.call(rel, installedInPlace: swappedInPlace);
+          return true;
+        }
+        await relaunchUpdatedApp();
+        return true;
+
+      case UpdateArtifactKind.linuxAppImage:
+        await Process.run('chmod', ['+x', file.path]);
+        final appImage = (Platform.environment['APPIMAGE'] ?? '').trim();
+        var swappedInPlace = false;
+        if (appImage.isNotEmpty) {
+          swappedInPlace = await _replaceLinuxAppImage(file, appImage);
+        }
+        if (swappedInPlace) {
+          await _safeDelete(file);
+          _stagedPath = null;
+          _relaunchExePath = appImage;
+        } else {
+          _relaunchExePath = file.path;
+        }
+
+        if (background) {
+          stage = UpdateStage.readyToRestart;
+          progress = null;
+          status = tr('Обновление {v} готово — перезапустите приложение')
+              .replaceAll('{v}', rel.versionName);
+          notifyListeners();
+          onBackgroundUpdateReady?.call(rel, installedInPlace: swappedInPlace);
+          return true;
+        }
+        await relaunchUpdatedApp();
+        return true;
+
+      case UpdateArtifactKind.linuxDeb:
+        if (background) {
+          final tmpDeb = await _prepareTmpDeb(rel, file);
+          if (tmpDeb != null && await _trySudoNoPassDeb(tmpDeb)) {
+            return _finishLinuxDebInstall(tmpDeb, file, rel, background: true);
+          }
+          if (tmpDeb != null) await _safeDelete(tmpDeb);
+          stage = UpdateStage.readyToInstall;
+          progress = null;
+          status = tr('Обновление {v} загружено')
+              .replaceAll('{v}', rel.versionName);
+          notifyListeners();
+          onBackgroundUpdateReady?.call(rel, installedInPlace: false);
+          return true;
+        }
+        return _installLinuxDeb(rel, file);
+    }
+  }
+
+  Future<File?> _prepareTmpDeb(ResolvedPlatformRelease rel, File file) async {
+    final tmpDeb = File('/tmp/polymusic-update-${rel.versionCode}.deb');
+    try {
+      await file.copy(tmpDeb.path);
+      await Process.run('chmod', ['0644', tmpDeb.path]);
+      return tmpDeb;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<bool> _trySudoNoPassDeb(File tmpDeb) async {
+    try {
+      final res = await Process.run('sudo', ['-n', 'dpkg', '-i', tmpDeb.path]);
+      return res.exitCode == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> _finishLinuxDebInstall(
+    File tmpDeb,
+    File stagedFile,
+    ResolvedPlatformRelease rel, {
+    required bool background,
+  }) async {
+    await _safeDelete(tmpDeb);
+    await _safeDelete(stagedFile);
+    _stagedPath = null;
+    final bin = File('/opt/polymusic/poly_music').existsSync()
+        ? '/opt/polymusic/poly_music'
+        : '/usr/bin/polymusic';
+    _relaunchExePath = bin;
+    if (background) {
+      stage = UpdateStage.readyToRestart;
+      progress = null;
+      status = tr('Обновление {v} готово — перезапустите приложение')
+          .replaceAll('{v}', rel.versionName);
+      notifyListeners();
+      onBackgroundUpdateReady?.call(rel, installedInPlace: true);
+      return true;
+    }
+    await relaunchUpdatedApp();
+    return true;
+  }
+
+  Future<bool> _installLinuxDeb(ResolvedPlatformRelease rel, File file) async {
+    stage = UpdateStage.installing;
+    progress = null;
+    status = tr('Устанавливаю…');
+    notifyListeners();
+
+    final tmpDeb = await _prepareTmpDeb(rel, file);
+    if (tmpDeb == null) {
+      _fail(tr('Не удалось установить обновление'));
+      return false;
+    }
+
+    // Tier 1: non-interactive passwordless sudo (zero prompts when configured).
+    if (await _trySudoNoPassDeb(tmpDeb)) {
+      return _finishLinuxDebInstall(tmpDeb, file, rel, background: false);
+    }
+
+    // Tier 2: Polkit GUI prompt (pkexec).
+    status = tr('Устанавливаю… Подтвердите пароль администратора');
+    notifyListeners();
+    var pkexecAuthMissing = false;
+    try {
+      final res = await Process.run('pkexec', ['dpkg', '-i', tmpDeb.path]);
+      if (res.exitCode == 0) {
+        return await _finishLinuxDebInstall(tmpDeb, file, rel, background: false);
+      }
+      if (res.exitCode == 126) {
+        await _safeDelete(tmpDeb);
+        stage = UpdateStage.readyToInstall;
+        progress = null;
+        status = tr('Установка отменена');
+        notifyListeners();
+        return false;
+      }
+      if (res.exitCode == 127) {
+        // Exit 127 = no Polkit authentication agent / not authorized -> fall back to GUI password prompt.
+        pkexecAuthMissing = true;
+      } else {
+        await _safeDelete(tmpDeb);
+        _fail(tr('Не удалось установить обновление'));
+        return false;
+      }
+    } on ProcessException {
+      pkexecAuthMissing = true;
+    }
+
+    // Tier 3: GUI password prompt via zenity / kdialog -> sudo -S dpkg -i.
+    if (pkexecAuthMissing) {
+      final promptOutcome = await _promptAndInstallWithSudo(tmpDeb);
+      if (promptOutcome == _LinuxSudoOutcome.success) {
+        return _finishLinuxDebInstall(tmpDeb, file, rel, background: false);
+      }
+      if (promptOutcome == _LinuxSudoOutcome.cancelled) {
+        await _safeDelete(tmpDeb);
+        stage = UpdateStage.readyToInstall;
+        progress = null;
+        status = tr('Установка отменена');
+        notifyListeners();
+        return false;
+      }
+      if (promptOutcome == _LinuxSudoOutcome.wrongPassword) {
+        await _safeDelete(tmpDeb);
+        stage = UpdateStage.readyToInstall;
+        progress = null;
+        status = tr('Неверный пароль или ошибка установки — попробуйте ещё раз');
+        notifyListeners();
+        return false;
+      }
+    }
+
+    // Tier 4: fallback to system package manager GUI (never browser).
+    try {
+      await Process.start(
+        'xdg-open',
+        [tmpDeb.path],
+        mode: ProcessStartMode.detached,
+      );
+      stage = UpdateStage.readyToInstall;
+      progress = null;
+      status = tr('Открыт установщик пакета');
+      notifyListeners();
+      return true;
+    } catch (_) {
+      await _safeDelete(tmpDeb);
+      _fail(tr('Не удалось установить обновление'));
+      return false;
+    }
+  }
+
+  Future<_LinuxSudoOutcome> _promptAndInstallWithSudo(File tmpDeb) async {
+    String? password;
+    final promptText =
+        tr('Введите пароль администратора для обновления Poly Music');
+
+    try {
+      final z = await Process.run('zenity', [
+        '--password',
+        '--title=Poly Music',
+      ]);
+      if (z.exitCode == 0) {
+        password = (z.stdout as String).replaceAll(RegExp(r'[\r\n]+$'), '');
+      } else {
+        return _LinuxSudoOutcome.cancelled;
+      }
+    } on ProcessException {
+      try {
+        final k = await Process.run('kdialog', [
+          '--title',
+          'Poly Music',
+          '--password',
+          promptText,
+        ]);
+        if (k.exitCode == 0) {
+          password = (k.stdout as String).replaceAll(RegExp(r'[\r\n]+$'), '');
+        } else {
+          return _LinuxSudoOutcome.cancelled;
+        }
+      } on ProcessException {
+        return _LinuxSudoOutcome.unavailable;
+      }
+    }
+
+    if (password.isEmpty) return _LinuxSudoOutcome.cancelled;
+
+    try {
+      final proc = await Process.start(
+        'sudo',
+        ['-S', '-k', '-p', '', 'dpkg', '-i', tmpDeb.path],
+      );
+      proc.stdin.writeln(password);
+      await proc.stdin.flush();
+      await proc.stdin.close();
+      final code = await proc.exitCode;
+      return code == 0
+          ? _LinuxSudoOutcome.success
+          : _LinuxSudoOutcome.wrongPassword;
+    } catch (_) {
+      return _LinuxSudoOutcome.unavailable;
+    }
+  }
+
+  Future<bool> _replaceWindowsLauncher(File downloaded, String launcherPath) =>
+      replaceWindowsLauncherFile(downloaded, launcherPath);
+
+  Future<bool> _replaceLinuxAppImage(File downloaded, String appImagePath) async {
+    final tmpNew = File('$appImagePath.poly-new');
+    try {
+      await downloaded.copy(tmpNew.path);
+      await Process.run('chmod', ['+x', tmpNew.path]);
+      await tmpNew.rename(appImagePath);
+      return true;
+    } catch (_) {
+      await _safeDelete(tmpNew);
+      return false;
+    }
+  }
+
+  Future<void> _startDetachedWindowsProcess(WindowsRelaunchSpec spec) async {
+    final starter = debugWindowsProcessStarter;
+    if (starter != null) {
+      await starter(spec);
+      return;
+    }
+    await Process.start(
+      spec.executable,
+      spec.arguments,
+      workingDirectory: spec.workingDirectory,
+      environment: spec.environment,
+      mode: ProcessStartMode.detached,
+    );
+  }
+
+  Future<void> _shutdownForWindowsRelaunch() async {
+    final beforeExit = onBeforeRelaunchExit;
+    if (beforeExit != null) {
+      try {
+        await beforeExit().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+    }
+    final quitFn = debugWindowsQuitApp;
+    try {
+      if (quitFn != null) {
+        await quitFn().timeout(const Duration(seconds: 2));
+      } else {
+        await WinPlatformService.instance
+            .quitApp()
+            .timeout(const Duration(seconds: 2));
+      }
+    } catch (_) {}
+    final waitDuration =
+        debugWindowsRelaunchExitDelay ?? const Duration(milliseconds: 1500);
+    if (waitDuration > Duration.zero) {
+      await Future.delayed(waitDuration);
+    }
+    final exitFn = debugExitProcess;
+    if (exitFn != null) {
+      exitFn(0);
+    } else {
+      exit(0);
+    }
+  }
+
+  Future<void> relaunchUpdatedApp() async {
+    final exe = _relaunchExePath;
+    if (exe == null || exe.isEmpty) return;
+    stage = UpdateStage.installing;
+    progress = null;
+    status = tr('Перезапускаю…');
+    notifyListeners();
+    try {
+      if (Platform.isLinux) {
+        // Wait for our current PID to exit completely so GApplication releases
+        // the single-instance D-Bus name before the updated binary starts.
+        await Process.start(
+          '/bin/sh',
+          [
+            '-c',
+            r'p="$1"; shift; i=0; while kill -0 "$p" 2>/dev/null && [ "$i" -lt 80 ]; do sleep 0.1; i=$((i+1)); done; exec "$@" >/dev/null 2>&1',
+            'poly_relaunch',
+            '$pid',
+            exe,
+          ],
+          mode: ProcessStartMode.detached,
+        );
+        exit(0);
+      } else if (Platform.isWindows) {
+        // Launch the updated executable directly as a native GUI process (no
+        // powershell.exe/cmd.exe wrapper — PowerShell 5.1 exits immediately
+        // when spawned with DETACHED_PROCESS / without a console host). The
+        // new stub/runner waits on POLY_WAIT_PID until this process exits.
+        final spec = buildWindowsRelaunchSpec(exe);
+        await _startDetachedWindowsProcess(spec);
+        await _shutdownForWindowsRelaunch();
+      } else {
+        await Process.start(
+          exe,
+          const <String>[],
+          mode: ProcessStartMode.detached,
+        );
+        await Future.delayed(const Duration(milliseconds: 250));
+        exit(0);
+      }
+    } catch (_) {
+      _fail(tr('Не удалось запустить обновление'));
+    }
+  }
+
+  Future<Directory> _updateDir() async {
+    final dir = Directory(
+      '${(await getApplicationSupportDirectory()).path}/ota_update',
+    );
+    await dir.create(recursive: true);
+    return dir;
+  }
+
+  String _artifactFileName(ResolvedPlatformRelease rel) {
+    switch (rel.kind) {
+      case UpdateArtifactKind.androidApk:
+        return 'poly-update.apk';
+      case UpdateArtifactKind.windowsExe:
+        return 'PolyMusic-update-${rel.versionCode}.exe';
+      case UpdateArtifactKind.linuxAppImage:
+        return 'PolyMusic-update-${rel.versionCode}.AppImage';
+      case UpdateArtifactKind.linuxDeb:
+        return 'polymusic-update-${rel.versionCode}.deb';
+    }
+  }
+
+  Future<File?> _findVerifiedStagedFile(ResolvedPlatformRelease rel) async {
+    if (!rel.hasValidSha256) return null;
+    try {
+      final dir = await _updateDir();
+      final candidate = File('${dir.path}/${_artifactFileName(rel)}');
+      if (!candidate.existsSync()) return null;
+      final got = await _sha256File(candidate);
+      if (got == rel.sha256) return candidate;
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _cleanupStaleUpdates() async {
+    try {
+      final dir = await _updateDir();
+      if (!dir.existsSync()) return;
+      await for (final entity in dir.list()) {
+        if (entity is File) {
+          await _safeDelete(entity);
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<String> _sha256File(File file) async =>
+      (await sha256.bind(file.openRead()).first).toString().toLowerCase();
+
+  Future<void> _safeDelete(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } catch (_) {}
+  }
+
+  /// Android delta patch: rebuilds the new APK from the installed APK + zstd patch.
+  Future<File?> _viaPatch(
+    ResolvedPlatformRelease rel, {
+    required bool sendAuth,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return null;
+    if (rel.patches.isEmpty) return null;
+    try {
+      final apk = await _install.invokeMethod<String>('apkPath');
+      if (apk == null) return null;
+      progress = null;
+      status = tr('Готовлю обновление…');
+      notifyListeners();
+      final mine = await _sha256File(File(apk));
+      final p = rel.patches[mine];
+      if (p is! Map || p['url'] is! String) return null;
+      final patchUri = resolveSafeUpdateUri(p['url'] as String);
+      if (patchUri == null) return null;
+      final useAuth = sendAuth && !patchUri.queryParameters.containsKey('t');
+      final patch = await _download(patchUri, 'poly-update.zst', sendAuth: useAuth);
+      progress = null;
+      status = tr('Собираю обновление…');
+      notifyListeners();
+      final out = File('${patch.parent.path}/poly-update.apk');
+      await applyApkPatch(old: apk, patch: patch.path, out: out.path);
+      await _safeDelete(patch);
+      final got = await _sha256File(out);
+      if (got == rel.sha256) return out;
+      await _safeDelete(out);
+    } catch (_) {
+      if (_cancelled) rethrow;
+    }
+    progress = 0;
+    status = tr('Скачиваю…');
+    notifyListeners();
+    return null;
+  }
+
+  /// Range-by-range download; a stalled or failed range is retried on its own.
+  Future<File> _download(Uri uri, String name, {bool sendAuth = false}) async {
+    final dir = await _updateDir();
+    final file = File('${dir.path}/$name');
+    if (await file.exists()) await file.delete();
+    final sink = file.openWrite();
+    final client = http.Client();
+    try {
+      int? total;
+      var pos = 0;
+      while (total == null || pos < total) {
+        if (_cancelled) throw StateError('cancelled');
+        final end = pos + _chunk - 1;
+        List<int>? bytes;
+        for (var attempt = 0; attempt < _tries && bytes == null; attempt++) {
+          if (_cancelled) throw StateError('cancelled');
+          if (attempt > 0) {
+            progress = total == null ? 0 : pos / total;
+            status = tr('Связь оборвалась, пробую ещё раз…');
+            notifyListeners();
+            await Future.delayed(Duration(seconds: attempt * 2));
+          }
+          try {
+            final req = http.Request('GET', uri)
+              ..followRedirects = false
+              ..headers['Range'] = 'bytes=$pos-$end';
+            if (sendAuth) req.headers.addAll(Api.instance.authHeaders);
+            final streamed = await client.send(req).timeout(_chunkTimeout);
+            if (streamed.statusCode == 206) {
+              final range = streamed.headers['content-range'] ?? '';
+              if (!range.trim().startsWith('bytes $pos-')) continue;
+              final parsedTotal = int.tryParse(range.split('/').last);
+              if (parsedTotal == null ||
+                  parsedTotal <= 0 ||
+                  parsedTotal > _maxUpdateBytes) {
+                throw StateError('update exceeds size limit');
+              }
+              total ??= parsedTotal;
+              final buf = <int>[];
+              await for (final chunk in streamed.stream.timeout(_chunkTimeout)) {
+                if (_cancelled) throw StateError('cancelled');
+                buf.addAll(chunk);
+                if (pos + buf.length > _maxUpdateBytes ||
+                    buf.length > _chunk * 2) {
+                  throw StateError('chunk exceeds size limit');
+                }
+              }
+              bytes = buf;
+            } else if (streamed.statusCode == 200 && pos == 0) {
+              final cl = streamed.contentLength;
+              if (cl != null && cl > _maxUpdateBytes) {
+                throw StateError('update exceeds size limit');
+              }
+              final buf = <int>[];
+              await for (final chunk in streamed.stream.timeout(_chunkTimeout)) {
+                if (_cancelled) throw StateError('cancelled');
+                buf.addAll(chunk);
+                if (buf.length > _maxUpdateBytes) {
+                  throw StateError('update exceeds size limit');
+                }
+              }
+              total = buf.length;
+              bytes = buf;
+            }
+          } on StateError {
+            rethrow;
+          } catch (_) {
+            // timeout / dropped connection → next attempt
+          }
+        }
+        if (bytes == null || bytes.isEmpty || pos + bytes.length > _maxUpdateBytes) {
+          throw StateError('download failed');
+        }
+        sink.add(bytes);
+        pos += bytes.length;
+        if (total != null && total > 0) {
+          progress = pos / total;
+          status = tr('Скачиваю… {p}%')
+              .replaceAll('{p}', '${(pos * 100 / total).round()}');
+          notifyListeners();
+        }
+      }
+    } finally {
+      client.close();
+      await sink.close();
+    }
+    return file;
+  }
+
+  void _fail(String msg) {
+    stage = UpdateStage.error;
+    progress = null;
+    errorMessage = msg;
+    status = msg;
+    notifyListeners();
+  }
+}
+
+class UpdateButton extends StatelessWidget {
+  const UpdateButton({super.key, required this.release});
+
+  /// {"url": "/download/…apk[?t=…]", "sha256": "…", "version_name": …} from /api/app/version.
+  final Map<String, dynamic> release;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: AppUpdater.instance,
+      builder: (context, _) {
+        final updater = AppUpdater.instance;
+        final resolved = resolvePlatformRelease(release);
+        final busy = updater.stage == UpdateStage.downloading ||
+            updater.stage == UpdateStage.verifying ||
+            updater.stage == UpdateStage.installing;
+        final cs = Theme.of(context).colorScheme;
+        final buttonLabel = updater.isReadyToRestart
+            ? tr('Перезапустить')
+            : updater.isReadyToInstall
+                ? tr('Установить')
+                : tr('Обновить');
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (updater.progress != null) ...[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: LinearProgressIndicator(
+                  value: updater.progress == 0 ? null : updater.progress,
+                  minHeight: 6,
+                ),
+              ),
+              const SizedBox(height: 8),
+            ],
+            if (updater.status != null) ...[
+              Text(
+                updater.status!,
+                style: TextStyle(color: cs.onTertiaryContainer),
+              ),
+              if (!kIsWeb &&
+                  defaultTargetPlatform == TargetPlatform.android &&
+                  updater.stage == UpdateStage.downloading) ...[
+                const SizedBox(height: 3),
+                Text(
+                  tr('Можно выйти в меню или свернуть приложение — загрузка продолжится в фоне'),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onTertiaryContainer.withValues(alpha: 0.78),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 8),
+            ],
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton(
+                    onPressed: busy || resolved == null
+                        ? null
+                        : () {
+                            if (updater.isReadyToRestart) {
+                              unawaited(updater.relaunchUpdatedApp());
+                            } else if (updater.isReadyToInstall &&
+                                resolved.kind == UpdateArtifactKind.androidApk) {
+                              unawaited(updater.installReadyAndroidUpdate());
+                            } else {
+                              unawaited(
+                                updater.downloadAndApply(
+                                  resolved,
+                                  background: false,
+                                ),
+                              );
+                            }
+                          },
+                    child: Text(buttonLabel),
+                  ),
+                ),
+                if (updater.stage == UpdateStage.downloading) ...[
+                  const SizedBox(width: 8),
+                  TextButton(
+                    onPressed: updater.cancel,
+                    child: Text(tr('Отмена')),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Non-blocking compact floating bar mounted above the mobile `MiniPlayer` while
+/// an Android OTA update is downloading in the background or ready to install.
+/// Lets the user freely browse the app or switch apps without losing progress.
+class FloatingUpdateBar extends StatelessWidget {
+  const FloatingUpdateBar({super.key, this.onOpenSettings});
+
+  final VoidCallback? onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return const SizedBox.shrink();
+    }
+    return ListenableBuilder(
+      listenable: AppUpdater.instance,
+      builder: (context, _) {
+        final updater = AppUpdater.instance;
+        if (updater.floatingDismissed) return const SizedBox.shrink();
+        final st = updater.stage;
+        final active = st == UpdateStage.downloading ||
+            st == UpdateStage.verifying ||
+            updater.isReadyToInstall;
+        if (!active) return const SizedBox.shrink();
+
+        final cs = Theme.of(context).colorScheme;
+        final ver = updater.available?.versionName ?? '';
+        final ready = updater.isReadyToInstall;
+        final pct = updater.progress != null && updater.progress! > 0
+            ? ' ${(updater.progress! * 100).round()}%'
+            : '';
+        final label = ready
+            ? (ver.isNotEmpty
+                ? tr('Обновление {v} готово').replaceAll('{v}', ver)
+                : tr('Обновление готово'))
+            : st == UpdateStage.verifying
+                ? tr('Проверяю обновление…')
+                : (ver.isNotEmpty
+                    ? '${tr('Загрузка')} $ver$pct'
+                    : '${tr('Скачиваю…')}$pct');
+
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+          child: Material(
+            color: ready
+                ? cs.primaryContainer
+                : cs.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(18),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: ready
+                  ? () => unawaited(updater.installReadyAndroidUpdate())
+                  : onOpenSettings,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+                    child: Row(
+                      children: [
+                        Icon(
+                          ready
+                              ? Icons.system_update_rounded
+                              : Icons.downloading_rounded,
+                          size: 18,
+                          color: ready ? cs.onPrimaryContainer : cs.primary,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: ready
+                                  ? cs.onPrimaryContainer
+                                  : cs.onSurface,
+                            ),
+                          ),
+                        ),
+                        if (ready) ...[
+                          const SizedBox(width: 6),
+                          FilledButton(
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(0, 32),
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            onPressed: () =>
+                                unawaited(updater.installReadyAndroidUpdate()),
+                            child: Text(
+                              tr('Установить'),
+                              style: const TextStyle(fontSize: 12.5),
+                            ),
+                          ),
+                        ],
+                        IconButton(
+                          tooltip: ready ? tr('Скрыть') : tr('Отмена'),
+                          visualDensity: VisualDensity.compact,
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 32,
+                            height: 32,
+                          ),
+                          onPressed: ready
+                              ? updater.dismissFloatingBar
+                              : updater.cancel,
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: 18,
+                            color: ready
+                                ? cs.onPrimaryContainer.withValues(alpha: 0.78)
+                                : cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (!ready)
+                    LinearProgressIndicator(
+                      value: (updater.progress == null || updater.progress == 0)
+                          ? null
+                          : updater.progress,
+                      minHeight: 3,
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}

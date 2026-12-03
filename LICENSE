@@ -1,0 +1,40 @@
+Copyright (c) 2025-2026 Polyhrom (Poly Music). All Rights Reserved.
+
+SOURCE-AVAILABLE LICENSE — NO DERIVATIVE DISTRIBUTION
+
+This repository publishes the client source code of Poly Music strictly for
+transparency, independent security auditing, bug reporting, and personal
+educational inspection.
+
+PERMITTED USES:
+1. You may view, clone, read, and audit the source code in this repository to
+   verify how the Poly Music client works and what network/system operations it
+   performs.
+2. You may compile the source code locally solely for personal security
+   verification or to prepare a bug report / pull request submitted to the
+   official Poly Music repository.
+
+PROHIBITED USES (WITHOUT PRIOR WRITTEN PERMISSION FROM THE COPYRIGHT HOLDER):
+1. You may NOT redistribute, publish, host, or distribute modified or
+   unmodified copies of this source code or compiled binaries derived from it
+   (including rebranded apps, forks published as standalone products, APK/EXE/
+   AppImage/deb mirrors, or app store uploads).
+2. You may NOT use any portion of this source code, UI design, assets, branding,
+   or audio engine in any other project, commercial or non-commercial.
+3. You may NOT remove, obscure, or alter copyright notices, trademark notices,
+   or this license text.
+
+DISCLAIMER:
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE.
+
+---
+Кратко по-русски:
+Исходный код клиента Poly Music открыт для аудита безопасности и проверки, что
+в приложении нет скрытых функций, вирусов и слежки. Копировать код в другие
+проекты, делать ребрендинг, выкладывать сторонние сборки или использовать проект
+в коммерческих целях без письменного разрешения автора запрещено (Все права
+защищены / All Rights Reserved).

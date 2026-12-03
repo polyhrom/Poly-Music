@@ -1,0 +1,2682 @@
+// Playback lives here, in the audio_service handler: it owns the queue (one source of
+// truth, survives the UI being killed), supports dual-deck equal-power crossfade,
+// loudness normalization, next-track audio prewarming, endless My Wave refill,
+// and Android Auto MediaBrowser navigation.
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:just_audio/just_audio.dart';
+
+import 'album_page.dart' show prefetchTrackAlbum;
+import 'api.dart' show Api;
+import 'art.dart' show prefetchArt;
+import 'history.dart' show listenHistory, recordHistory;
+import 'i18n.dart' show tr;
+import 'listen_buckets.dart';
+import 'settings_page.dart' show incognitoOn;
+import 'smart_wave.dart' show recordWaveOutcome, smartWave;
+import 'src/rust/api/core.dart';
+import 'src/rust/api/core.dart' as core_api show search;
+import 'src/rust/api/library.dart' show PlaylistInfo, favorites, getSetting, importedTracks, playlists, recordListen, setSetting;
+import 'sync.dart' show scheduleSync;
+import 'wave_feedback.dart' show WaveFeedback;
+
+const String lastPlaybackSettingKey = 'last_playback_v1';
+
+class SavedPlaybackTrack {
+  const SavedPlaybackTrack({
+    required this.source,
+    required this.id,
+    required this.title,
+    required this.artist,
+    this.artwork,
+    required this.durationSec,
+  });
+
+  final String source;
+  final String id;
+  final String title;
+  final String artist;
+  final String? artwork;
+  final double durationSec;
+}
+
+class SavedPlaybackState {
+  const SavedPlaybackState({
+    required this.index,
+    required this.positionMs,
+    required this.isWave,
+    required this.shuffle,
+    required this.loopMode,
+    required this.tracks,
+  });
+
+  final int index;
+  final int positionMs;
+  final bool isWave;
+  final bool shuffle;
+  final String loopMode;
+  final List<SavedPlaybackTrack> tracks;
+}
+
+/// Encodes a bounded playback snapshot (up to [maxBefore] tracks before +
+/// current + up to [maxAfter] tracks after = max 51 tracks by default) into
+/// compact JSON without ephemeral proxy URLs. Returns null when [queue] is empty.
+String? encodeLastPlaybackJson({
+  required List<Track> queue,
+  required int currentIndex,
+  required int positionMs,
+  required bool isWave,
+  required bool shuffle,
+  required String loopMode,
+  int maxBefore = 10,
+  int maxAfter = 40,
+}) {
+  if (queue.isEmpty) return null;
+  final safeBefore = math.max(0, maxBefore);
+  final safeAfter = math.max(0, maxAfter);
+  final activeIdx = currentIndex.clamp(0, queue.length - 1);
+  final sliceStart = math.max(0, activeIdx - safeBefore);
+  final sliceEnd = math.min(queue.length, activeIdx + 1 + safeAfter);
+  final relIdx = activeIdx - sliceStart;
+  final normalizedLoop = (loopMode == 'all' || loopMode == 'one') ? loopMode : 'off';
+  final encodedTracks = <Map<String, dynamic>>[
+    for (var k = sliceStart; k < sliceEnd; k++)
+      {
+        's': queue[k].source,
+        'i': queue[k].id,
+        't': queue[k].title,
+        'a': queue[k].artist,
+        'w': (queue[k].artwork != null && queue[k].artwork!.isNotEmpty) ? queue[k].artwork : null,
+        'd': (queue[k].durationSec.isFinite && queue[k].durationSec > 0)
+            ? double.parse(queue[k].durationSec.toStringAsFixed(2))
+            : 0,
+      },
+  ];
+  return jsonEncode({
+    'v': 1,
+    'idx': relIdx,
+    'pos_ms': positionMs < 0 ? 0 : positionMs,
+    'wave': isWave,
+    'shuffle': shuffle,
+    'loop': normalizedLoop,
+    'tracks': encodedTracks,
+  });
+}
+
+/// Decodes a persisted `'last_playback_v1'` JSON payload. Returns null on empty,
+/// unsupported version, or malformed data.
+SavedPlaybackState? decodeLastPlaybackJson(String? raw) {
+  if (raw == null || raw.trim().isEmpty) return null;
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    if (decoded['v'] != 1) return null;
+    final rawTracks = decoded['tracks'];
+    if (rawTracks is! List || rawTracks.isEmpty) return null;
+
+    final rawIdx = (decoded['idx'] as num?)?.toInt() ?? 0;
+    var adjustedIdx = rawIdx;
+    final parsed = <SavedPlaybackTrack>[];
+    for (var k = 0; k < rawTracks.length; k++) {
+      final item = rawTracks[k];
+      if (item is! Map) {
+        if (k < rawIdx) adjustedIdx--;
+        continue;
+      }
+      final source = item['s'] is String ? (item['s'] as String).trim() : '';
+      final id = item['i'] is String ? (item['i'] as String).trim() : '';
+      if (source.isEmpty || id.isEmpty) {
+        if (k < rawIdx) adjustedIdx--;
+        continue;
+      }
+      final title = item['t'] is String ? item['t'] as String : '';
+      final artist = item['a'] is String ? item['a'] as String : '';
+      final rawArt = item['w'] is String ? (item['w'] as String).trim() : null;
+      final artwork = (rawArt != null && rawArt.isNotEmpty) ? rawArt : null;
+      final rawDur = item['d'] is num ? (item['d'] as num).toDouble() : 0.0;
+      final durationSec = (rawDur.isFinite && rawDur > 0) ? rawDur : 0.0;
+      parsed.add(SavedPlaybackTrack(
+        source: source,
+        id: id,
+        title: title,
+        artist: artist,
+        artwork: artwork,
+        durationSec: durationSec,
+      ));
+    }
+    if (parsed.isEmpty) return null;
+
+    final idx = adjustedIdx.clamp(0, parsed.length - 1);
+    final rawPos = (decoded['pos_ms'] as num?)?.toInt() ?? 0;
+    final posMs = rawPos < 0 ? 0 : rawPos;
+    final rawLoop = decoded['loop'];
+    final loopMode = (rawLoop == 'all' || rawLoop == 'one') ? rawLoop as String : 'off';
+    return SavedPlaybackState(
+      index: idx,
+      positionMs: posMs,
+      isWave: decoded['wave'] == true,
+      shuffle: decoded['shuffle'] == true,
+      loopMode: loopMode,
+      tracks: parsed,
+    );
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Clamps a restored playback position safely within `[0, durMs]`, resetting to
+/// `Duration.zero` if the track was already within 2.5 seconds of its end.
+Duration clampRestoredPosition(int posMs, int durMs) {
+  if (posMs <= 0) return Duration.zero;
+  if (durMs > 0) {
+    if (posMs >= durMs - 2500) return Duration.zero;
+    return Duration(milliseconds: posMs.clamp(0, durMs));
+  }
+  return Duration(milliseconds: posMs);
+}
+
+MediaItem toItem(Track t) => MediaItem(
+      id: t.url,
+      title: t.title,
+      artist: t.artist,
+      artUri: t.artwork == null ? null : Uri.tryParse(t.artwork!),
+      duration: t.durationSec > 0 ? Duration(milliseconds: (t.durationSec * 1000).round()) : null,
+      extras: {'source': t.source, 'id': t.id},
+    );
+
+/// «Слушать вместе» (together.dart) as the player sees it: what the user does here is
+/// also sent to the room; what comes from the room is applied straight to [player].
+abstract class RoomLink {
+  void local(String action, {int? positionMs, int? index});
+  void localQueue(List<Track> list, int index);
+  Future<void> send(String action, [Map<String, dynamic> extra = const {}]);
+  /// A track ended by itself: the queue moved on from global index [from].
+  void advanced(int from);
+  /// True while the room's state is being applied (its index changes aren't reported back).
+  bool get applying;
+}
+
+/// Stable facade exposed as `PolyAudioHandler.player` so callers & widgets stay
+/// subscribed smoothly even when dual-deck crossfade swaps the active AudioPlayer.
+class PolyPlayerView {
+  PolyPlayerView(this._h);
+  final PolyAudioHandler _h;
+
+  bool get playing => _h._restoredUnloaded ? false : _h._ap.playing;
+  Stream<bool> get playingStream => _h._playingCtrl.stream;
+  Duration get position => _h._currentPosition;
+  Stream<Duration> get positionStream => _h._posCtrl.stream;
+  Duration? get duration => _h._currentDuration;
+  Stream<Duration?> get durationStream => _h._durationCtrl.stream;
+  int? get currentIndex => _h._currentIdx;
+  Stream<int?> get currentIndexStream => _h._indexCtrl.stream;
+  LoopMode get loopMode => _h._effectiveLoopMode;
+  Stream<LoopMode> get loopModeStream => _h._loopModeCtrl.stream;
+  double get speed => _h._ap.speed;
+  ProcessingState get processingState => _h._restoredUnloaded
+      ? (_h._materializing != null ? ProcessingState.loading : ProcessingState.idle)
+      : _h._ap.processingState;
+  Duration get bufferedPosition => _h._restoredUnloaded ? Duration.zero : _h._ap.bufferedPosition;
+  bool get hasNext {
+    if (_h._restoredUnloaded) {
+      final i = _h._restoredIdx;
+      if (i == null || _h.tracks.isEmpty) return false;
+      if (_h._effectiveLoopMode == LoopMode.all) return _h.tracks.length > 1;
+      return i + 1 < _h.tracks.length;
+    }
+    return _h._ap.hasNext;
+  }
+
+  bool get hasPrevious {
+    if (_h._restoredUnloaded) {
+      final i = _h._restoredIdx;
+      if (i == null || _h.tracks.isEmpty) return false;
+      if (_h._effectiveLoopMode == LoopMode.all) return _h.tracks.length > 1;
+      return i > 0;
+    }
+    return _h._ap.hasPrevious;
+  }
+
+  Future<void> play() {
+    if (_h._restoredUnloaded) {
+      return _h._materializeRestored(autoPlay: true);
+    }
+    return _h._ap.play();
+  }
+
+  Future<void> pause() async {
+    if (_h._restoredUnloaded) {
+      _h._pauseRestored();
+      return;
+    }
+    await _h._ap.pause();
+    _h._scheduleSavePlayback();
+  }
+
+  Future<void> seek(Duration? position, {int? index}) async {
+    _h._cancelCrossfade();
+    if (_h._restoredUnloaded) {
+      _h._seekRestored(position, index: index);
+      return;
+    }
+    await _h._ap.seek(position, index: index);
+    _h._scheduleSavePlayback();
+  }
+
+  Future<void> setSpeed(double s) async {
+    await _h._ap.setSpeed(s);
+    if (_h._fadingDeck != null) {
+      unawaited(_h._fadingDeck!.setSpeed(s).catchError((_) {}));
+    }
+  }
+
+  Future<void> setLoopMode(LoopMode m) async {
+    _h._loopAll = m == LoopMode.all;
+    if (m == LoopMode.one) {
+      final c = _h.current;
+      _h.loopKey = c != null ? PolyAudioHandler._key(c) : '__one__';
+    } else {
+      _h.loopKey = null;
+    }
+    if (!_h._restoredUnloaded) {
+      await _h._ap.setLoopMode(m);
+    }
+    _h._loopModeCtrl.add(m);
+    _h._scheduleSavePlayback();
+  }
+
+  Future<void> seekToNext() async {
+    if (_h._restoredUnloaded) {
+      _h._stepRestored(1);
+      return;
+    }
+    await _h._ap.seekToNext();
+  }
+
+  Future<void> seekToPrevious() async {
+    if (_h._restoredUnloaded) {
+      _h._stepRestored(-1);
+      return;
+    }
+    await _h._ap.seekToPrevious();
+  }
+}
+
+class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
+  RoomLink? room;
+
+  // Deferred playback restore state (lazy materialization without eager audio/network I/O)
+  bool _restoredUnloaded = false;
+  int? _restoredIdx;
+  Duration _restoredPos = Duration.zero;
+  Duration? _restoredDuration;
+  Future<void>? _materializing;
+
+  // Persistent last-playback state
+  Timer? _savePlaybackDebounce;
+  DateTime? _lastPeriodicSaveAt;
+  String? _lastSavedPlaybackJson;
+  int _saveEpoch = 0;
+  Future<void> _saveChain = Future<void>.value();
+
+  int? get _currentIdx => _restoredUnloaded ? _restoredIdx : _ap.currentIndex;
+  Duration get _currentPosition => _restoredUnloaded ? _restoredPos : _ap.position;
+  Duration? get _currentDuration => _restoredUnloaded ? _restoredDuration : _ap.duration;
+
+  LoopMode get _effectiveLoopMode {
+    if (_restoredUnloaded) {
+      final i = _restoredIdx;
+      final t = i != null && i >= 0 && i < tracks.length ? tracks[i] : null;
+      if (loopKey != null && (loopKey == '__one__' || (t != null && loopKey == _key(t)))) {
+        return LoopMode.one;
+      }
+      return _loopAll ? LoopMode.all : LoopMode.off;
+    }
+    return _ap.loopMode;
+  }
+
+  String get _loopModeTag => switch (_effectiveLoopMode) {
+        LoopMode.one => 'one',
+        LoopMode.all => 'all',
+        LoopMode.off => 'off',
+      };
+
+  int windowStart = 0;
+  int get globalIndex => windowStart + (_currentIdx ?? 0);
+  List<Track> get queueFromWindow => [...tracks, ..._pending];
+
+  final List<AndroidEqualizer> _eqs = [AndroidEqualizer(), AndroidEqualizer()];
+  final List<AndroidLoudnessEnhancer> _louds = [AndroidLoudnessEnhancer(), AndroidLoudnessEnhancer()];
+  late final List<AudioPlayer> _decks = [
+    AudioPlayer(
+      audioPipeline: AudioPipeline(androidAudioEffects: [_eqs[0], _louds[0]]),
+      maxSkipsOnError: 6,
+    ),
+    AudioPlayer(
+      audioPipeline: AudioPipeline(androidAudioEffects: [_eqs[1], _louds[1]]),
+      maxSkipsOnError: 6,
+    ),
+  ];
+
+  int _activeDeck = 0;
+  AudioPlayer get _ap => _decks[_activeDeck];
+  AudioPlayer get _standby => _decks[1 - _activeDeck];
+
+  /// Primary equalizer manipulated by the UI sheet (replicated cleanly to standby deck).
+  AndroidEqualizer get equalizer => _eqs[0];
+  late final PolyPlayerView player = PolyPlayerView(this);
+
+  final _playingCtrl = StreamController<bool>.broadcast();
+  final _posCtrl = StreamController<Duration>.broadcast();
+  final _durationCtrl = StreamController<Duration?>.broadcast();
+  final _indexCtrl = StreamController<int?>.broadcast();
+  final _loopModeCtrl = StreamController<LoopMode>.broadcast();
+
+  /// User master volume (`0.0..1.0`) & mute state (used primarily by desktop UI/shortcuts).
+  final ValueNotifier<double> masterVolume = ValueNotifier<double>(1.0);
+  final ValueNotifier<bool> muted = ValueNotifier<bool>(false);
+  double _lastNonZeroVolume = 1.0;
+  Timer? _volSaveDebounce;
+
+  Future<void> setMasterVolume(double v) async {
+    final clamped = v.isNaN ? 1.0 : v.clamp(0.0, 1.0);
+    masterVolume.value = clamped;
+    if (clamped > 0.0) {
+      _lastNonZeroVolume = clamped;
+      if (muted.value) muted.value = false;
+    }
+    _volSaveDebounce?.cancel();
+    _volSaveDebounce = Timer(const Duration(milliseconds: 300), () {
+      setSetting(key: 'audio_master_volume', value: clamped.toStringAsFixed(3)).catchError((_) {});
+    });
+    if (!_restoredUnloaded) {
+      await _applyDeckGain(_activeDeck, current, fadeFactor: _xfadeInFactor);
+      if (_fadingDeck != null) {
+        await _applyDeckGain(1 - _activeDeck, null, fadeFactor: _xfadeOutFactor);
+      }
+    }
+  }
+
+  Future<void> toggleMute() async {
+    if (muted.value) {
+      muted.value = false;
+      if (masterVolume.value <= 0.0) {
+        masterVolume.value = _lastNonZeroVolume > 0.0 ? _lastNonZeroVolume : 0.5;
+      }
+    } else if (masterVolume.value <= 0.0) {
+      masterVolume.value = _lastNonZeroVolume > 0.0 ? _lastNonZeroVolume : 0.5;
+    } else {
+      _lastNonZeroVolume = masterVolume.value;
+      muted.value = true;
+    }
+    if (!_restoredUnloaded) {
+      await _applyDeckGain(_activeDeck, current, fadeFactor: _xfadeInFactor);
+      if (_fadingDeck != null) {
+        await _applyDeckGain(1 - _activeDeck, null, fadeFactor: _xfadeOutFactor);
+      }
+    }
+  }
+
+  List<double>? _savedEqGains;
+  Timer? _eqSaveDebounce;
+  bool _eqPrimaryHooked = false;
+
+  /// Loudness normalization across YouTube / SoundCloud / local tracks.
+  bool normLoudness = true;
+  final Map<String, double> _gainCache = {};
+
+  Future<void> setLoudnessNorm(bool on) async {
+    if (normLoudness == on) return;
+    normLoudness = on;
+    await setSetting(key: 'audio_norm_loudness', value: on ? '1' : '0').catchError((_) {});
+    if (!_restoredUnloaded) {
+      await _applyDeckGain(_activeDeck, current);
+      if (_fadingDeck != null) {
+        await _applyDeckGain(1 - _activeDeck, null);
+      }
+    }
+  }
+
+  List<MediaItem> _items = [];
+  List<Track> tracks = [];
+  Track? get current {
+    final i = _currentIdx;
+    return i != null && i >= 0 && i < tracks.length ? tracks[i] : null;
+  }
+
+  static const int _maxPlayerLogs = 25;
+  final List<String> recentPlayerLogs = <String>[];
+  DateTime? _bufferingSince;
+  Timer? _stallTimer;
+
+  static String _scrubDiag(String raw) {
+    var s = raw
+        .replaceAll(RegExp(r'https?://[^\s,)\]]+'), '<url>')
+        .replaceAll(RegExp(r'(?:Bearer\s+)[A-Za-z0-9._\-~+/=]+', caseSensitive: false), 'Bearer <redacted>')
+        .replaceAll(RegExp(r'(?:[?&](?:t|token|key|sig|signature|auth)=)[^&\s]+', caseSensitive: false), '?<redacted>')
+        .replaceAll(RegExp(r'[\r\n\t]+'), ' ')
+        .trim();
+    if (s.length > 140) s = '${s.substring(0, 140)}…';
+    return s;
+  }
+
+  void _logDiag(String msg) {
+    final now = DateTime.now();
+    final hh = now.hour.toString().padLeft(2, '0');
+    final mm = now.minute.toString().padLeft(2, '0');
+    final ss = now.second.toString().padLeft(2, '0');
+    recentPlayerLogs.add('$hh:$mm:$ss ${_scrubDiag(msg)}');
+    while (recentPlayerLogs.length > _maxPlayerLogs) {
+      recentPlayerLogs.removeAt(0);
+    }
+  }
+
+  static String _fmtDiagDur(Duration? d) {
+    if (d == null || d.isNegative) return '--:--';
+    final total = d.inSeconds;
+    final m = (total ~/ 60).toString().padLeft(2, '0');
+    final s = (total % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  String diagnosticSummary() {
+    final cur = current;
+    final pos = _fmtDiagDur(_currentPosition);
+    final dur = _fmtDiagDur(
+      _currentDuration ??
+          (cur != null && cur.durationSec > 0
+              ? Duration(milliseconds: (cur.durationSec * 1000).round())
+              : null),
+    );
+    final state = '${player.playing ? 'playing' : 'paused'}/${player.processingState.name}';
+    final repeat = _loopModeTag;
+    final header = <String>[
+      'state=$state pos=$pos/$dur speed=${_ap.speed.toStringAsFixed(2)}x${_restoredUnloaded ? ' restored=1' : ''}',
+      'wave=${isWave ? 'on' : 'off'} shuffle=${shuffleOn.value ? 'on' : 'off'} repeat=$repeat'
+          '${room != null ? ' room=on' : ''}${incognitoOn.value ? ' incognito=on' : ''}',
+      'queue=${tracks.length}+${_pending.length} idx=${_currentIdx ?? -1} global=$globalIndex'
+          '${cur != null ? ' cur=${cur.source}:${cur.id}' : ''}',
+    ].join('\n');
+    if (recentPlayerLogs.isEmpty) return header;
+    const maxChars = 850;
+    final selected = <String>[];
+    var used = header.length + 16;
+    for (var i = recentPlayerLogs.length - 1; i >= 0; i--) {
+      final line = recentPlayerLogs[i];
+      if (used + line.length + 1 > maxChars) break;
+      selected.add(line);
+      used += line.length + 1;
+    }
+    if (selected.isEmpty) return header;
+    return '$header\nlogs(${selected.length}/${recentPlayerLogs.length}):\n${selected.reversed.join('\n')}';
+  }
+
+  DateTime? sleepAt;
+  Timer? _sleep;
+  int? sleepAfterTracks;
+  ScaffoldMessengerState? _messenger;
+  set messenger(ScaffoldMessengerState? m) => _messenger = m;
+
+  void setSleepAfterTracks(int? n) {
+    _sleep?.cancel();
+    sleepAt = null;
+    sleepAfterTracks = n;
+  }
+
+  void setSleepTimer(Duration? d) {
+    _sleep?.cancel();
+    sleepAfterTracks = null;
+    sleepAt = d == null ? null : DateTime.now().add(d);
+    if (d != null) {
+      _sleep = Timer(d, () {
+        sleepAt = null;
+        pause();
+      });
+    }
+  }
+
+  /// Crossfade duration in seconds (0 = off; >0 uses dual-deck equal-power overlap).
+  int fadeSec = 0;
+
+  // Dual-deck crossfade state
+  double _xfadeInFactor = 1.0;
+  double _xfadeOutFactor = 0.0;
+  AudioPlayer? _fadingDeck;
+  Timer? _xfadeTimer;
+  int _prepGen = -1;
+  int _prepForIdx = -1;
+  bool _preparing = false;
+  bool _prepReady = false;
+  int _prepKeepBack = 0;
+  List<Track> _prepSubTracks = const [];
+  int _prepNewLocalIdx = 0;
+  DateTime? _lastManualSeekAt;
+  bool _suppressCrossfadeForCurrentTrack = false;
+
+  /// Clamps manual seeks slightly inside the track duration so container/VBR
+  /// duration jitter cannot land past EOF and skip to the next track.
+  @visibleForTesting
+  static Duration clampManualSeekPosition(Duration position, Duration? total) {
+    if (position <= Duration.zero) return Duration.zero;
+    if (total != null && total > const Duration(seconds: 3)) {
+      final maxPos = total - const Duration(milliseconds: 1200);
+      if (position > maxPos) return maxPos;
+    }
+    return position;
+  }
+
+  void _resetPreparedCrossfade() {
+    _prepGen = -1;
+    _prepForIdx = -1;
+    _preparing = false;
+    _prepReady = false;
+    _prepSubTracks = const [];
+  }
+
+  void _cancelCrossfade() {
+    _xfadeTimer?.cancel();
+    _xfadeTimer = null;
+    _xfadeInFactor = 1.0;
+    _xfadeOutFactor = 0.0;
+    final old = _fadingDeck;
+    _fadingDeck = null;
+    if (old != null) {
+      unawaited(old.stop().catchError((_) {}));
+    }
+    unawaited(_applyDeckGain(_activeDeck, current));
+  }
+
+  double _targetGainDbFor(Track? t) {
+    if (!normLoudness || t == null) return 0.0;
+    final raw = _gainCache[_key(t)];
+    if (raw != null) return raw.clamp(-8.0, 6.0);
+    // SoundCloud masters typically sit ~3 dB louder than YouTube's -14 LUFS target.
+    if (t.source == 'soundcloud') return -2.5;
+    return 0.0;
+  }
+
+  double _baseLinearVol(Track? t) {
+    final db = _targetGainDbFor(t);
+    if (db >= 0.0) return 1.0;
+    return math.pow(10.0, db / 20.0).toDouble().clamp(0.35, 1.0);
+  }
+
+  Future<void> _applyDeckGain(int deckIdx, Track? t, {double fadeFactor = 1.0}) async {
+    final userFactor = muted.value ? 0.0 : masterVolume.value.clamp(0.0, 1.0);
+    final boostDb = (normLoudness && t != null && userFactor > 0.0)
+        ? _targetGainDbFor(t).clamp(0.0, 6.0)
+        : 0.0;
+    final lin = _baseLinearVol(t) * fadeFactor * userFactor;
+    try {
+      await _decks[deckIdx].setVolume(lin.clamp(0.0, 1.0));
+    } catch (_) {}
+    if (!kIsWeb) {
+      try {
+        final l = _louds[deckIdx];
+        final wantOn = boostDb > 0.05;
+        if (l.enabled != wantOn ||
+            ((defaultTargetPlatform == TargetPlatform.windows ||
+                    defaultTargetPlatform == TargetPlatform.linux) &&
+                wantOn)) {
+          await l.setEnabled(wantOn);
+        }
+        if (wantOn) await l.setTargetGain(boostDb);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _ensureLoudnessHint(Track t) async {
+    if (kIsWeb || t.url.isEmpty || _gainCache.containsKey(_key(t))) return;
+    final uri = Uri.tryParse(t.url);
+    if (uri == null || !uri.path.startsWith('/t/')) return;
+    final lUri = uri.replace(path: uri.path.replaceFirst('/t/', '/l/'));
+    final client = http.Client();
+    try {
+      final resp = await client.get(lUri).timeout(const Duration(seconds: 4));
+      if (resp.statusCode != 200) return;
+      final decoded = jsonDecode(resp.body);
+      if (decoded is Map && decoded['gain_db'] is num) {
+        final g = (decoded['gain_db'] as num).toDouble().clamp(-14.0, 14.0);
+        _gainCache[_key(t)] = g;
+        if (current != null && _key(current!) == _key(t)) {
+          await _applyDeckGain(_activeDeck, t, fadeFactor: _xfadeInFactor);
+        }
+      }
+    } catch (_) {
+    } finally {
+      client.close();
+    }
+  }
+
+  // Next-track audio prewarming (i + 1)
+  Timer? _prewarmTimer;
+  http.Client? _prewarmClient;
+  String? _prewarmedKey;
+
+  void _cancelPrewarm() {
+    _prewarmTimer?.cancel();
+    _prewarmTimer = null;
+    try {
+      _prewarmClient?.close();
+    } catch (_) {}
+    _prewarmClient = null;
+  }
+
+  void _prefetchActiveAlbum(Track? track) {
+    try {
+      prefetchTrackAlbum(track);
+    } catch (_) {}
+  }
+
+  void _schedulePrewarm(int idx) {
+    _cancelPrewarm();
+    if (kIsWeb) return;
+    Track? next;
+    if (idx + 1 < tracks.length) {
+      next = tracks[idx + 1];
+    } else if (_pending.isNotEmpty) {
+      next = _pending.first;
+    }
+    if (next == null || next.source == 'local' || next.url.isEmpty) return;
+    final nk = _key(next);
+    if (_prewarmedKey == nk) return;
+    final target = next;
+    final gen = _gen;
+    _prewarmTimer = Timer(const Duration(milliseconds: 1600), () async {
+      if (gen != _gen || !_ap.playing) return;
+      _prewarmedKey = nk;
+      final client = http.Client();
+      _prewarmClient = client;
+      try {
+        final req = http.Request('GET', Uri.parse(target.url))..headers['X-Poly-Prewarm'] = '1';
+        final resp = await client.send(req).timeout(const Duration(seconds: 9));
+        final hdr = resp.headers['x-poly-gain-db'];
+        if (hdr != null) {
+          final parsed = double.tryParse(hdr);
+          if (parsed != null && parsed.isFinite) {
+            _gainCache[nk] = parsed.clamp(-14.0, 14.0);
+          }
+        }
+        await resp.stream.drain<void>().catchError((_) {});
+      } catch (_) {
+      } finally {
+        if (identical(_prewarmClient, client)) _prewarmClient = null;
+        try {
+          client.close();
+        } catch (_) {}
+      }
+    });
+  }
+
+  // Equalizer sync + persistence
+  Future<void> loadAudioSettings() async {
+    try {
+      normLoudness = (await getSetting(key: 'audio_norm_loudness')) != '0';
+      final rawVol = double.tryParse(await getSetting(key: 'audio_master_volume') ?? '');
+      if (rawVol != null && rawVol.isFinite) {
+        final v = rawVol.clamp(0.0, 1.0);
+        masterVolume.value = v;
+        if (v > 0.0) _lastNonZeroVolume = v;
+        if (_ap.processingState != ProcessingState.idle) {
+          unawaited(_applyDeckGain(_activeDeck, current, fadeFactor: _xfadeInFactor));
+        }
+      }
+      final rawEq = await getSetting(key: 'eq_gains_v1');
+      if (rawEq != null && rawEq.isNotEmpty) {
+        final decoded = jsonDecode(rawEq);
+        if (decoded is List) {
+          _savedEqGains = [for (final x in decoded) (x as num).toDouble()];
+          unawaited(_applySavedEqToDeck(0));
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _applySavedEqToDeck(int deckIdx) async {
+    if (kIsWeb) return;
+    final gains = _savedEqGains;
+    if (gains == null || gains.isEmpty) return;
+    try {
+      final eq = _eqs[deckIdx];
+      await eq.setEnabled(gains.any((g) => g.abs() > 0.05));
+      final params = await eq.parameters;
+      for (var i = 0; i < params.bands.length && i < gains.length; i++) {
+        await params.bands[i].setGain(gains[i].clamp(params.minDecibels, params.maxDecibels));
+      }
+    } catch (_) {}
+  }
+
+  void _hookPrimaryEqSync() {
+    if (kIsWeb || _eqPrimaryHooked) return;
+    _eqPrimaryHooked = true;
+    _eqs[0].parameters.then((params) async {
+      await _applySavedEqToDeck(0);
+      for (final b in params.bands) {
+        b.gainStream.listen((_) {
+          _savedEqGains = [for (final x in params.bands) x.gain];
+          _applySavedEqToDeck(1);
+          _eqSaveDebounce?.cancel();
+          _eqSaveDebounce = Timer(const Duration(milliseconds: 450), () {
+            final g = _savedEqGains;
+            if (g != null) {
+              setSetting(key: 'eq_gains_v1', value: jsonEncode(g)).catchError((_) {});
+            }
+          });
+        });
+      }
+    }).catchError((_) {});
+  }
+
+  void _checkCrossfade(Duration pos) {
+    if (_suppressCrossfadeForCurrentTrack) return;
+    if (_lastManualSeekAt != null &&
+        DateTime.now().difference(_lastManualSeekAt!) < const Duration(milliseconds: 900)) {
+      return;
+    }
+    final total = _ap.duration;
+    if (kIsWeb || fadeSec <= 0 || room != null || loopKey != null || !_ap.playing || total == null) return;
+    if (total.inSeconds <= fadeSec * 3) return;
+    final curIdx = _ap.currentIndex;
+    if (curIdx == null || curIdx < 0 || curIdx + 1 >= tracks.length) return;
+    final remMs = (total - pos).inMilliseconds;
+    if (remMs < 0) return;
+
+    // 1. Prepare standby deck ~4 seconds before the fade window begins.
+    if (remMs <= (fadeSec + 4) * 1000 &&
+        !_preparing &&
+        !_prepReady &&
+        _xfadeTimer == null &&
+        (_prepGen != _gen || _prepForIdx != curIdx)) {
+      _prepareStandbyForCrossfade(curIdx);
+    }
+
+    // 2. Start true dual-deck equal-power overlap when reaching the fade window.
+    if (remMs <= fadeSec * 1000 &&
+        _prepReady &&
+        _prepGen == _gen &&
+        _prepForIdx == curIdx &&
+        _xfadeTimer == null) {
+      unawaited(_beginCrossfadeOverlap(curIdx));
+    }
+  }
+
+  Future<void> _prepareStandbyForCrossfade(int curIdx) async {
+    _preparing = true;
+    final gen = _gen;
+    final keepBack = math.max(0, (curIdx + 1) - 5);
+    final subTracks = List<Track>.of(tracks.sublist(keepBack));
+    final nextLocalIdx = (curIdx + 1) - keepBack;
+    try {
+      final standby = _standby;
+      await standby.pause();
+      await standby.setVolume(0.0);
+      await standby.setLoopMode(LoopMode.off);
+      await standby.setSpeed(_ap.speed);
+      await standby.setAudioSources(subTracks.map(_source).toList(), initialIndex: nextLocalIdx);
+      if (gen != _gen || room != null || !_ap.playing || _ap.currentIndex != curIdx) {
+        return;
+      }
+      unawaited(_applySavedEqToDeck(1 - _activeDeck));
+      unawaited(_ensureLoudnessHint(subTracks[nextLocalIdx]));
+      _prepGen = gen;
+      _prepForIdx = curIdx;
+      _prepKeepBack = keepBack;
+      _prepSubTracks = subTracks;
+      _prepNewLocalIdx = nextLocalIdx;
+      _prepReady = true;
+    } catch (_) {
+    } finally {
+      _preparing = false;
+    }
+  }
+
+  Future<void> _beginCrossfadeOverlap(int curIdx) async {
+    if (!_prepReady || _prepGen != _gen || _prepForIdx != curIdx || _xfadeTimer != null) return;
+    _prepReady = false;
+    final nextLocalIdx = _prepNewLocalIdx;
+    final subTracks = _prepSubTracks;
+    final keepBack = _prepKeepBack;
+    if (nextLocalIdx < 0 || nextLocalIdx >= subTracks.length) return;
+
+    _finalizePlay(endedNaturally: true);
+
+    final outgoingDeckIdx = _activeDeck;
+    final outgoingDeck = _decks[outgoingDeckIdx];
+    final outgoingTrack = _activeTrack;
+    final incomingDeckIdx = 1 - _activeDeck;
+    final incomingDeck = _decks[incomingDeckIdx];
+
+    _activeDeck = incomingDeckIdx;
+    _fadingDeck = outgoingDeck;
+
+    windowStart += keepBack;
+    tracks = subTracks;
+    _items = tracks.map(toItem).toList();
+    _activeIdx = nextLocalIdx;
+    _lastIndex = nextLocalIdx;
+    _activeTrack = tracks[nextLocalIdx];
+    _playedMs = 0;
+    _lastPosMs = 0;
+    _knownDurMs = (_activeTrack!.durationSec * 1000).round();
+    _finalized = false;
+    _manualSkip = false;
+    _counted = null;
+    _lastManualSeekAt = null;
+    _suppressCrossfadeForCurrentTrack = false;
+    if (_userQueuedCount > 0) _userQueuedCount = math.max(0, _userQueuedCount - 1);
+
+    _xfadeInFactor = 0.0;
+    _xfadeOutFactor = 1.0;
+
+    unawaited(_applySavedEqToDeck(incomingDeckIdx));
+    await _applyDeckGain(incomingDeckIdx, _activeTrack, fadeFactor: 0.0);
+    unawaited(_ensureLoudnessHint(_activeTrack!));
+
+    if (nextLocalIdx < _items.length) mediaItem.add(_items[nextLocalIdx]);
+    queue.add(List.of(_items));
+    _emitDeckSnapshot();
+    _scheduleSavePlayback();
+    unawaited(_syncLoop());
+    _extend(nextLocalIdx);
+    _schedulePrewarm(nextLocalIdx);
+    _prefetchActiveAlbum(_activeTrack);
+    for (var k = 1; k <= 2 && nextLocalIdx + k < _items.length; k++) {
+      final art = _items[nextLocalIdx + k].artUri?.toString();
+      prefetchArt(art);
+      prefetchArt(art, size: 52);
+    }
+
+    unawaited(incomingDeck.play());
+
+    final totalMs = (fadeSec * 1000).clamp(500, 12000);
+    final startedAt = DateTime.now();
+    _xfadeTimer = Timer.periodic(const Duration(milliseconds: 50), (t) {
+      final elapsedMs = DateTime.now().difference(startedAt).inMilliseconds;
+      final frac = (elapsedMs / totalMs).clamp(0.0, 1.0);
+      // Equal-power crossfade curve: keeps perceived energy flat across transition.
+      _xfadeOutFactor = math.cos(frac * math.pi / 2);
+      _xfadeInFactor = math.sin(frac * math.pi / 2);
+
+      unawaited(_applyDeckGain(outgoingDeckIdx, outgoingTrack, fadeFactor: _xfadeOutFactor));
+      unawaited(_applyDeckGain(incomingDeckIdx, _activeTrack, fadeFactor: _xfadeInFactor));
+
+      if (frac >= 1.0 || !_ap.playing) {
+        t.cancel();
+        _xfadeTimer = null;
+        _xfadeInFactor = 1.0;
+        _xfadeOutFactor = 0.0;
+        _fadingDeck = null;
+        unawaited(_applyDeckGain(incomingDeckIdx, _activeTrack, fadeFactor: 1.0));
+        unawaited(outgoingDeck.stop().catchError((_) {}));
+      }
+    });
+  }
+
+  void _emitDeckSnapshot() {
+    _playingCtrl.add(_ap.playing);
+    _posCtrl.add(_ap.position);
+    _durationCtrl.add(_ap.duration);
+    _indexCtrl.add(_ap.currentIndex);
+    _loopModeCtrl.add(_ap.loopMode);
+    _broadcast(_ap.playbackEvent);
+  }
+
+  /// Whether the active queue belongs to «Моя волна» (affects wave feedback & rebuilds).
+  bool isWave = false;
+
+  /// Streaming-style queue shuffle: keeps the currently playing track uninterrupted,
+  /// shuffles upcoming items, and restores original playlist/album order when turned off.
+  final ValueNotifier<bool> shuffleOn = ValueNotifier<bool>(false);
+  List<Track>? _unshuffledFull;
+  List<Track>? _preShuffleUpcoming;
+
+  int? _counted;
+  int? _lastIndex;
+  int? _activeIdx;
+  Track? _activeTrack;
+  int _playedMs = 0;
+  int? _lastPosMs;
+  int _knownDurMs = 0;
+  bool _finalized = false;
+  bool _manualSkip = false;
+
+  void suppressFinalizeFor(Track t) {
+    if (_activeTrack != null && _activeTrack!.source == t.source && _activeTrack!.id == t.id) {
+      _finalized = true;
+    }
+  }
+
+  void suppressFinalizeWhere(bool Function(Track) test) {
+    if (_activeTrack != null && test(_activeTrack!)) {
+      _finalized = true;
+    }
+  }
+
+  void _finalizePlay({required bool endedNaturally, bool manualSkip = false}) {
+    if (_finalized || _activeTrack == null) return;
+    _finalized = true;
+    if (incognitoOn.value) return;
+    final t = _activeTrack!;
+    final durSec = _knownDurMs > 0 ? _knownDurMs / 1000.0 : t.durationSec;
+    final playedSec = _playedMs / 1000.0;
+    final frac = durSec > 0 ? (playedSec / durSec) : 0.0;
+    final naturalComplete = endedNaturally && ((durSec > 0 && frac >= 0.50) || playedSec >= 30.0);
+    String? outcome;
+    if (naturalComplete || (durSec > 0 && frac >= 0.85) || (durSec <= 0 && playedSec >= 120.0)) {
+      outcome = 'complete';
+    } else if ((durSec > 0 && frac >= 0.40) || playedSec >= 90.0) {
+      outcome = 'partial';
+    } else if ((playedSec >= 1.5 || (manualSkip && isWave)) && (durSec <= 0 || frac < 0.30)) {
+      outcome = 'skip';
+    }
+    if (outcome != null) {
+      WaveFeedback.note(t.source, t.id, t.title, t.artist, outcome, inWave: isWave, listenedSec: playedSec);
+      recordWaveOutcome(outcome, inWave: isWave);
+    }
+  }
+
+  DateTime? _lastFetchRetry;
+
+  PolyAudioHandler() {
+    _hookPrimaryEqSync();
+    for (var d = 0; d < 2; d++) {
+      final deckIdx = d;
+      final p = _decks[deckIdx];
+
+      p.createPositionStream(minPeriod: const Duration(milliseconds: 120), maxPeriod: const Duration(milliseconds: 250)).listen((pos) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        _checkCrossfade(pos);
+      });
+
+      p.positionStream.listen((pos) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        _posCtrl.add(pos);
+        final i = p.currentIndex;
+        final t = current;
+        if (i == null || t == null) return;
+        final curMs = pos.inMilliseconds;
+        if (i == _activeIdx && _activeTrack != null) {
+          if (_lastPosMs != null && p.playing) {
+            final delta = curMs - _lastPosMs!;
+            if (delta > 0 && delta <= 2500) {
+              _playedMs += delta;
+            }
+          }
+          _lastPosMs = curMs;
+        }
+        if (p.playing && room == null && !incognitoOn.value && tracks.isNotEmpty) {
+          final now = DateTime.now();
+          if (_lastPeriodicSaveAt == null ||
+              now.difference(_lastPeriodicSaveAt!).inMilliseconds >= 5000) {
+            _lastPeriodicSaveAt = now;
+            unawaited(_writePlaybackState());
+          }
+        }
+        // Keep endless wave buffered if a previous refill failed transiently.
+        final ahead = (tracks.length - 1 - i) + _pending.length;
+        if (ahead <= 5 &&
+            !_loadingMore &&
+            room == null &&
+            (_more != null || isWave) &&
+            (_lastFetchRetry == null || DateTime.now().difference(_lastFetchRetry!).inSeconds >= 6)) {
+          _fetchMore(i);
+        }
+        if (_counted == i) return;
+        final dur = p.duration?.inSeconds ?? t.durationSec.round();
+        final needMs = ((dur > 0 && dur < 60 ? dur / 2.0 : 30.0) * 1000).round();
+        if (_playedMs >= needMs) {
+          _counted = i;
+          if (!incognitoOn.value) {
+            recordListen(artist: t.artist, seconds: dur > 0 ? dur.toDouble() : 30)
+                .then((_) => scheduleSync())
+                .catchError((_) {});
+            recordListenTime(dur > 0 ? dur.toDouble() : 30).catchError((_) {});
+            recordHistory(t).catchError((_) {});
+          }
+        }
+      });
+
+      p.playbackEventStream.listen((e) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        _broadcast(e);
+      });
+
+      p.playingStream.listen((v) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        _playingCtrl.add(v);
+        _broadcast(p.playbackEvent);
+        if (v) {
+          final idx = p.currentIndex;
+          if (idx != null) _schedulePrewarm(idx);
+        } else {
+          _cancelPrewarm();
+        }
+      });
+
+      p.loopModeStream.listen((m) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        _loopModeCtrl.add(m);
+      });
+
+      p.processingStateStream.distinct().listen((st) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        if (st == ProcessingState.buffering || st == ProcessingState.loading) {
+          _bufferingSince ??= DateTime.now();
+          _stallTimer?.cancel();
+          _stallTimer = Timer(const Duration(milliseconds: 3500), () {
+            final curSt = _ap.processingState;
+            if ((curSt == ProcessingState.buffering || curSt == ProcessingState.loading) && _ap.playing) {
+              final cur = current;
+              _logDiag(
+                'audio_stall ${curSt.name}>3.5s ${cur != null ? "${cur.source}:${cur.id}" : "none"} pos=${_ap.position.inSeconds}s',
+              );
+            }
+          });
+        } else {
+          _stallTimer?.cancel();
+          _stallTimer = null;
+          final since = _bufferingSince;
+          _bufferingSince = null;
+          if (since != null && st == ProcessingState.ready) {
+            final waitMs = DateTime.now().difference(since).inMilliseconds;
+            if (waitMs >= 3500) {
+              _logDiag('stall_recovered ${waitMs}ms');
+            }
+          }
+        }
+      });
+
+      p.errorStream.listen((Object err) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        final cur = current;
+        _logDiag('playback_error [${cur != null ? "${cur.source}:${cur.id}" : "none"}]: $err');
+        final messenger = _messenger;
+        if (messenger != null) {
+          messenger.showSnackBar(SnackBar(content: Text(tr('Трек недоступен — пропускаю'))));
+        }
+      });
+
+      p.currentIndexStream.listen((i) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        _indexCtrl.add(i);
+        final prevIdx = _lastIndex;
+        final wasManual = _manualSkip;
+        if (i != null && _lastIndex != null && i != _lastIndex) {
+          final prevDurSec = _knownDurMs > 0 ? _knownDurMs / 1000.0 : (_activeTrack?.durationSec ?? 0.0);
+          final prevCursorSec = (_lastPosMs ?? 0) / 1000.0;
+          final prevPlayedSec = _playedMs / 1000.0;
+          final minPlayed = prevDurSec > 0 ? (prevDurSec * 0.5).clamp(5.0, 30.0) : 15.0;
+          final endedNat = !_manualSkip &&
+              prevPlayedSec >= minPlayed &&
+              (prevDurSec <= 0 ? prevPlayedSec >= 15.0 : prevCursorSec >= prevDurSec - 3.0);
+          _finalizePlay(endedNaturally: endedNat, manualSkip: _manualSkip);
+          _manualSkip = false;
+        }
+        if (i != null && i != _lastIndex && i < tracks.length) {
+          _activeIdx = i;
+          _activeTrack = tracks[i];
+          _playedMs = 0;
+          _lastPosMs = null;
+          _knownDurMs = (_activeTrack!.durationSec * 1000).round();
+          _finalized = false;
+          _lastManualSeekAt = null;
+          _suppressCrossfadeForCurrentTrack = false;
+          _resetPreparedCrossfade();
+          unawaited(_applyDeckGain(_activeDeck, _activeTrack, fadeFactor: _xfadeInFactor));
+          unawaited(_ensureLoudnessHint(_activeTrack!));
+          _schedulePrewarm(i);
+          _prefetchActiveAlbum(_activeTrack);
+          if (prevIdx != null) {
+            _logDiag('source_switch #${windowStart + i} ${tracks[i].source}:${tracks[i].id}${wasManual ? " (skip)" : ""}');
+          }
+          _scheduleSavePlayback();
+        }
+        if (i != null && _lastIndex != null && i != _lastIndex && sleepAfterTracks != null) {
+          sleepAfterTracks = sleepAfterTracks! - 1;
+          if (sleepAfterTracks! <= 0) {
+            sleepAfterTracks = null;
+            pause();
+          }
+        }
+        final r = room;
+        if (r != null && i != null && _lastIndex != null && i == _lastIndex! + 1 && !r.applying) {
+          r.advanced(windowStart + _lastIndex!);
+        }
+        if (i != null && _lastIndex != null && i > _lastIndex! && _userQueuedCount > 0) {
+          _userQueuedCount = math.max(0, _userQueuedCount - (i - _lastIndex!));
+        }
+        _lastIndex = i;
+        _syncLoop();
+        if (i != null && i < _items.length) {
+          mediaItem.add(_items[i]);
+        }
+        if (i != null) _extend(i);
+        for (var k = 1; i != null && k <= 2 && i + k < _items.length; k++) {
+          final art = _items[i + k].artUri?.toString();
+          prefetchArt(art);
+          prefetchArt(art, size: 52);
+        }
+      });
+
+      p.durationStream.listen((d) {
+        if (deckIdx != _activeDeck || _restoredUnloaded) return;
+        _durationCtrl.add(d);
+        final i = p.currentIndex;
+        if (d != null && i != null && i < _items.length) {
+          if (i == _activeIdx) _knownDurMs = d.inMilliseconds;
+          _items[i] = _items[i].copyWith(duration: d);
+          mediaItem.add(_items[i]);
+        }
+      });
+    }
+  }
+
+  static const _chunk = 25;
+  List<Track> _pending = [];
+  int _gen = 0;
+  int _userQueuedCount = 0;
+
+  static String _key(Track t) => '${t.source}:${t.id}';
+
+  static Map<String, dynamic> _trackJson(Track t) => {
+        'source': t.source,
+        'id': t.id,
+        'title': t.title,
+        'artist': t.artist,
+        'artwork': t.artwork,
+        'duration': t.durationSec,
+      };
+
+  static AudioSource _source(Track t) {
+    var uri = Uri.parse(t.url);
+    if (kIsWeb && uri.path.endsWith('/api/music/stream')) {
+      final ticket = Api.instance.streamTicket ?? '';
+      final qp = Map<String, String>.of(uri.queryParameters)..remove('token');
+      if (ticket.isNotEmpty) qp['t'] = ticket;
+      uri = uri.replace(queryParameters: qp);
+    }
+    return AudioSource.uri(uri, tag: toItem(t));
+  }
+
+  Future<List<Track>> Function()? _more;
+  bool _loadingMore = false;
+
+  Future<List<Track>> _radio() {
+    final last = tracks.last;
+    return related(source: last.source, id: last.id);
+  }
+
+  // ───────────────────────── Persistent last-playback restore (deferred)
+
+  String? _buildPlaybackSnapshotJson() {
+    if (room != null || incognitoOn.value || tracks.isEmpty) return null;
+    final fullQueue = queueFromWindow;
+    if (fullQueue.isEmpty) return null;
+    final idx = (_currentIdx ?? _activeIdx ?? 0).clamp(0, fullQueue.length - 1);
+    final posMs = _currentPosition.inMilliseconds;
+    return encodeLastPlaybackJson(
+      queue: fullQueue,
+      currentIndex: idx,
+      positionMs: posMs,
+      isWave: isWave,
+      shuffle: shuffleOn.value,
+      loopMode: _loopModeTag,
+    );
+  }
+
+  void _scheduleSavePlayback() {
+    if (room != null || incognitoOn.value || tracks.isEmpty) return;
+    _savePlaybackDebounce?.cancel();
+    _savePlaybackDebounce = Timer(const Duration(milliseconds: 250), () {
+      _savePlaybackDebounce = null;
+      unawaited(_writePlaybackState());
+    });
+  }
+
+  Future<void> _writePlaybackState({bool force = false}) {
+    _savePlaybackDebounce?.cancel();
+    _savePlaybackDebounce = null;
+    final encoded = _buildPlaybackSnapshotJson();
+    if (encoded == null) return Future<void>.value();
+    if (!force && encoded == _lastSavedPlaybackJson) return _saveChain;
+    final epoch = _saveEpoch;
+    _lastPeriodicSaveAt = DateTime.now();
+    final op = _saveChain.then((_) async {
+      if (epoch != _saveEpoch) return;
+      try {
+        await setSetting(key: lastPlaybackSettingKey, value: encoded);
+        if (epoch == _saveEpoch) {
+          _lastSavedPlaybackJson = encoded;
+        }
+      } catch (_) {}
+    });
+    _saveChain = op.catchError((_) {});
+    return op;
+  }
+
+  Future<void> flushPlaybackState() => _writePlaybackState(force: false);
+
+  Future<void> clearLastPlayback() {
+    _savePlaybackDebounce?.cancel();
+    _savePlaybackDebounce = null;
+    _saveEpoch++;
+    _lastSavedPlaybackJson = null;
+    _lastPeriodicSaveAt = null;
+    _gen++;
+    _restoredUnloaded = false;
+    _restoredIdx = null;
+    _restoredPos = Duration.zero;
+    _restoredDuration = null;
+    _materializing = null;
+    tracks = [];
+    _pending = [];
+    _items = [];
+    windowStart = 0;
+    _userQueuedCount = 0;
+    _activeIdx = null;
+    _activeTrack = null;
+    _lastIndex = null;
+    _knownDurMs = 0;
+    _lastPosMs = null;
+    _playedMs = 0;
+    _finalized = true;
+    _counted = null;
+    isWave = false;
+    _more = null;
+    loopKey = null;
+    _loopAll = false;
+    shuffleOn.value = false;
+    _unshuffledFull = null;
+    _preShuffleUpcoming = null;
+    queue.add(const []);
+    mediaItem.add(null);
+    _prefetchActiveAlbum(null);
+    _indexCtrl.add(null);
+    _posCtrl.add(Duration.zero);
+    _durationCtrl.add(null);
+    _playingCtrl.add(false);
+    _loopModeCtrl.add(LoopMode.off);
+    playbackState.add(playbackState.value.copyWith(
+      controls: const [],
+      processingState: AudioProcessingState.idle,
+      playing: false,
+      updatePosition: Duration.zero,
+      bufferedPosition: Duration.zero,
+      queueIndex: null,
+    ));
+    final epoch = _saveEpoch;
+    final op = _saveChain.then((_) async {
+      if (epoch != _saveEpoch) return;
+      try {
+        await setSetting(key: lastPlaybackSettingKey, value: '');
+      } catch (_) {}
+    });
+    _saveChain = op.catchError((_) {});
+    return op;
+  }
+
+  Future<Track?> _rebuildSavedTrack(
+    SavedPlaybackTrack st,
+    Map<String, Track> localById,
+  ) async {
+    if (st.source == 'local') {
+      final found = localById[st.id];
+      if (found == null) return null;
+      if (found.durationSec <= 0 && st.durationSec > 0) {
+        return Track(
+          source: found.source,
+          id: found.id,
+          title: found.title,
+          artist: found.artist,
+          artwork: found.artwork,
+          durationSec: st.durationSec,
+          url: found.url,
+        );
+      }
+      return found;
+    }
+    if (st.source == 'youtube' || st.source == 'soundcloud' || st.source == 'bandcamp') {
+      try {
+        final built = await trackFromLink(
+          source: st.source,
+          id: st.id,
+          title: st.title,
+          artist: st.artist,
+          artwork: st.artwork,
+        );
+        if (st.durationSec > 0 && built.durationSec <= 0) {
+          return Track(
+            source: built.source,
+            id: built.id,
+            title: built.title,
+            artist: built.artist,
+            artwork: built.artwork,
+            durationSec: st.durationSec,
+            url: built.url,
+          );
+        }
+        return built;
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  Future<void> restoreLastPlayback() async {
+    if (tracks.isNotEmpty || _ap.playing || room != null) return;
+    String? raw;
+    try {
+      raw = await getSetting(key: lastPlaybackSettingKey);
+    } catch (_) {
+      return;
+    }
+    final saved = decodeLastPlaybackJson(raw);
+    if (saved == null || saved.tracks.isEmpty) return;
+
+    Map<String, Track> localById = const {};
+    if (saved.tracks.any((t) => t.source == 'local')) {
+      try {
+        final localList = await importedTracks();
+        localById = {for (final t in localList) t.id: t};
+      } catch (_) {
+        localById = const {};
+      }
+    }
+
+    final resolved = await Future.wait<Track?>([
+      for (final st in saved.tracks) _rebuildSavedTrack(st, localById),
+    ]);
+    if (tracks.isNotEmpty || _ap.playing || room != null) return;
+
+    var adjustedIdx = saved.index;
+    var activeWasSkipped = false;
+    final rebuilt = <Track>[];
+    for (var i = 0; i < resolved.length; i++) {
+      final t = resolved[i];
+      if (t == null) {
+        if (i < saved.index) {
+          adjustedIdx--;
+        } else if (i == saved.index) {
+          activeWasSkipped = true;
+        }
+        continue;
+      }
+      rebuilt.add(t);
+    }
+    if (rebuilt.isEmpty) return;
+
+    final idx = adjustedIdx.clamp(0, rebuilt.length - 1);
+    final active = rebuilt[idx];
+    final durMs = active.durationSec > 0 ? (active.durationSec * 1000).round() : 0;
+    final pos = activeWasSkipped ? Duration.zero : clampRestoredPosition(saved.positionMs, durMs);
+    final dur = durMs > 0 ? Duration(milliseconds: durMs) : null;
+
+    _gen++;
+    tracks = rebuilt;
+    _pending = [];
+    windowStart = 0;
+    _userQueuedCount = 0;
+    _items = tracks.map(toItem).toList();
+    _activeIdx = idx;
+    _activeTrack = active;
+    _lastIndex = idx;
+    _knownDurMs = durMs;
+    _lastPosMs = pos.inMilliseconds;
+    _playedMs = 0;
+    _finalized = true;
+    _counted = null;
+    _manualSkip = false;
+    _lastManualSeekAt = null;
+    _suppressCrossfadeForCurrentTrack = false;
+    isWave = saved.isWave;
+    _more = saved.isWave ? smartWave : null;
+    shuffleOn.value = saved.shuffle;
+    _unshuffledFull = null;
+    _preShuffleUpcoming = null;
+
+    final LoopMode restoredLoop;
+    if (saved.loopMode == 'one') {
+      _loopAll = false;
+      loopKey = _key(active);
+      restoredLoop = LoopMode.one;
+    } else if (saved.loopMode == 'all') {
+      _loopAll = true;
+      loopKey = null;
+      restoredLoop = LoopMode.all;
+    } else {
+      _loopAll = false;
+      loopKey = null;
+      restoredLoop = LoopMode.off;
+    }
+
+    _restoredUnloaded = true;
+    _restoredIdx = idx;
+    _restoredPos = pos;
+    _restoredDuration = dur;
+    _materializing = null;
+
+    queue.add(List.of(_items));
+    mediaItem.add(_items[idx]);
+    _prefetchActiveAlbum(active);
+    _indexCtrl.add(idx);
+    _posCtrl.add(_restoredPos);
+    _durationCtrl.add(_restoredDuration);
+    _playingCtrl.add(false);
+    _loopModeCtrl.add(restoredLoop);
+    _emitRestoredPlaybackState();
+    _logDiag('restored_queue len=${tracks.length} idx=$idx pos=${pos.inSeconds}s wave=${isWave ? 1 : 0}');
+  }
+
+  void _emitRestoredPlaybackState({
+    AudioProcessingState processingState = AudioProcessingState.idle,
+  }) {
+    playbackState.add(playbackState.value.copyWith(
+      controls: const [
+        MediaControl.skipToPrevious,
+        MediaControl.play,
+        MediaControl.skipToNext,
+      ],
+      systemActions: const {
+        MediaAction.seek,
+        MediaAction.seekForward,
+        MediaAction.seekBackward,
+      },
+      androidCompactActionIndices: const [0, 1, 2],
+      processingState: processingState,
+      playing: false,
+      updatePosition: _restoredPos,
+      bufferedPosition: Duration.zero,
+      speed: _ap.speed,
+      queueIndex: _restoredIdx,
+    ));
+  }
+
+  void _selectRestoredTrack(int newIdx, {Duration pos = Duration.zero}) {
+    if (!_restoredUnloaded || tracks.isEmpty) return;
+    final clampedIdx = newIdx.clamp(0, tracks.length - 1);
+    final track = tracks[clampedIdx];
+    final durMs = track.durationSec > 0 ? (track.durationSec * 1000).round() : 0;
+    final dur = durMs > 0 ? Duration(milliseconds: durMs) : null;
+    final safePos = pos <= Duration.zero ? Duration.zero : clampManualSeekPosition(pos, dur);
+    _restoredIdx = clampedIdx;
+    _restoredPos = safePos;
+    _restoredDuration = dur;
+    _activeIdx = clampedIdx;
+    _lastIndex = clampedIdx;
+    _activeTrack = track;
+    _knownDurMs = durMs;
+    _lastPosMs = safePos.inMilliseconds;
+    _playedMs = 0;
+    _finalized = true;
+    if (clampedIdx < _items.length) mediaItem.add(_items[clampedIdx]);
+    _prefetchActiveAlbum(track);
+    _indexCtrl.add(clampedIdx);
+    _posCtrl.add(_restoredPos);
+    _durationCtrl.add(_restoredDuration);
+    _loopModeCtrl.add(_effectiveLoopMode);
+    _emitRestoredPlaybackState();
+    _scheduleSavePlayback();
+  }
+
+  void _seekRestored(Duration? position, {int? index}) {
+    if (!_restoredUnloaded || tracks.isEmpty) return;
+    final curIdx = (_restoredIdx ?? 0).clamp(0, tracks.length - 1);
+    final targetIdx = (index ?? curIdx).clamp(0, tracks.length - 1);
+    final indexChanged = targetIdx != curIdx;
+    if (indexChanged && _materializing != null) {
+      _gen++;
+      _materializing = null;
+    }
+    final nextPos = position ?? (indexChanged ? Duration.zero : _restoredPos);
+    _selectRestoredTrack(targetIdx, pos: nextPos);
+    if (indexChanged) _extend(targetIdx);
+  }
+
+  void _stepRestored(int delta) {
+    if (!_restoredUnloaded || tracks.isEmpty) return;
+    final cur = (_restoredIdx ?? 0).clamp(0, tracks.length - 1);
+    int? nextIdx;
+    if (delta > 0) {
+      if (cur + 1 < tracks.length) {
+        nextIdx = cur + 1;
+      } else if (_effectiveLoopMode == LoopMode.all && tracks.length > 1) {
+        nextIdx = 0;
+      }
+    } else if (delta < 0) {
+      if (cur > 0) {
+        nextIdx = cur - 1;
+      } else if (_effectiveLoopMode == LoopMode.all && tracks.length > 1) {
+        nextIdx = tracks.length - 1;
+      }
+    }
+    if (nextIdx != null) {
+      if (_materializing != null) {
+        _gen++;
+        _materializing = null;
+      }
+      room?.local('jump', index: windowStart + nextIdx);
+      _selectRestoredTrack(nextIdx, pos: Duration.zero);
+      _extend(nextIdx);
+    }
+  }
+
+  void _pauseRestored() {
+    if (_materializing != null) {
+      _gen++;
+      _materializing = null;
+      _emitRestoredPlaybackState(processingState: AudioProcessingState.idle);
+    }
+    _playingCtrl.add(false);
+    _scheduleSavePlayback();
+  }
+
+  void _revertRestoredAfterError({
+    required int idx,
+    required Duration pos,
+    required Duration? dur,
+  }) {
+    final safeIdx = idx.clamp(0, tracks.length - 1);
+    _restoredUnloaded = true;
+    _restoredIdx = safeIdx;
+    _restoredPos = pos;
+    _restoredDuration = dur;
+    _activeIdx = safeIdx;
+    _lastIndex = safeIdx;
+    _activeTrack = tracks[safeIdx];
+    _lastPosMs = pos.inMilliseconds;
+    _finalized = true;
+    _playingCtrl.add(false);
+    _posCtrl.add(_restoredPos);
+    _durationCtrl.add(_restoredDuration);
+    _indexCtrl.add(_restoredIdx);
+    _loopModeCtrl.add(_effectiveLoopMode);
+    _emitRestoredPlaybackState(processingState: AudioProcessingState.idle);
+  }
+
+  Future<bool> _loadRestoredIntoDeck({
+    required int gen,
+    required int idx,
+    required Duration pos,
+    required Duration? dur,
+  }) async {
+    final list = List<Track>.of(tracks);
+    if (list.isEmpty) return false;
+    _emitRestoredPlaybackState(processingState: AudioProcessingState.loading);
+    try {
+      if (kIsWeb) await Api.instance.ensureStreamTicket();
+      if (gen != _gen || !_restoredUnloaded || tracks.isEmpty) {
+        if (_restoredUnloaded && tracks.isNotEmpty) {
+          _emitRestoredPlaybackState(processingState: AudioProcessingState.idle);
+        }
+        return false;
+      }
+      final safeIdx = idx.clamp(0, list.length - 1);
+      await _ap.setAudioSources(
+        list.map(_source).toList(),
+        initialIndex: safeIdx,
+        initialPosition: pos,
+      );
+      if (gen != _gen || !_restoredUnloaded || tracks.isEmpty) {
+        if (_restoredUnloaded && tracks.isNotEmpty) {
+          _emitRestoredPlaybackState(processingState: AudioProcessingState.idle);
+        }
+        return false;
+      }
+
+      _restoredUnloaded = false;
+      _restoredIdx = null;
+      _restoredPos = Duration.zero;
+      _restoredDuration = null;
+
+      final active = safeIdx < tracks.length ? tracks[safeIdx] : null;
+      _activeIdx = safeIdx;
+      _lastIndex = safeIdx;
+      _activeTrack = active;
+      _lastPosMs = pos.inMilliseconds;
+      _playedMs = 0;
+      _counted = null;
+      _finalized = false;
+      final realDur = _ap.duration;
+      if (realDur != null && realDur > Duration.zero) {
+        _knownDurMs = realDur.inMilliseconds;
+        if (safeIdx < _items.length) {
+          _items[safeIdx] = _items[safeIdx].copyWith(duration: realDur);
+          mediaItem.add(_items[safeIdx]);
+        }
+      } else if (active != null && active.durationSec > 0) {
+        _knownDurMs = (active.durationSec * 1000).round();
+      }
+      unawaited(_applySavedEqToDeck(_activeDeck));
+      if (active != null) {
+        await _applyDeckGain(_activeDeck, active, fadeFactor: 1.0);
+        unawaited(_ensureLoudnessHint(active));
+      }
+      await _syncLoop();
+      if (gen != _gen || tracks.isEmpty) return false;
+      _emitDeckSnapshot();
+      _schedulePrewarm(safeIdx);
+      _prefetchActiveAlbum(active);
+      _extend(safeIdx);
+      _scheduleSavePlayback();
+      return true;
+    } catch (e) {
+      _logDiag('restore_materialize_err: $e');
+      if (gen == _gen && tracks.isNotEmpty) {
+        _revertRestoredAfterError(idx: idx, pos: pos, dur: dur);
+      }
+      return false;
+    }
+  }
+
+  Future<void> _materializeRestored({required bool autoPlay}) async {
+    final inflight = _materializing;
+    if (inflight != null) {
+      await inflight;
+      if (autoPlay && !_restoredUnloaded && !_ap.playing && tracks.isNotEmpty) {
+        await _ap.play();
+      }
+      return;
+    }
+    if (!_restoredUnloaded || tracks.isEmpty) {
+      if (autoPlay) await _ap.play();
+      return;
+    }
+    final gen = _gen;
+    final idx = (_restoredIdx ?? 0).clamp(0, tracks.length - 1);
+    final pos = _restoredPos;
+    final dur = _restoredDuration;
+    final op = _loadRestoredIntoDeck(gen: gen, idx: idx, pos: pos, dur: dur);
+    _materializing = op;
+    var ok = false;
+    try {
+      ok = await op;
+    } finally {
+      if (identical(_materializing, op)) _materializing = null;
+    }
+    if (!ok || !autoPlay || gen != _gen || _restoredUnloaded || tracks.isEmpty) {
+      return;
+    }
+    try {
+      await _ap.play();
+    } catch (e) {
+      _logDiag('restore_play_err: $e');
+      if (gen == _gen && tracks.isNotEmpty) {
+        _revertRestoredAfterError(idx: idx, pos: pos, dur: dur);
+      }
+    }
+  }
+
+  Future<void> playList(
+    List<Track> list,
+    int index, {
+    Future<List<Track>> Function()? more,
+    bool remote = false,
+    bool wave = false,
+    bool? shuffle,
+  }) async {
+    _cancelCrossfade();
+    _resetPreparedCrossfade();
+    _cancelPrewarm();
+    _restoredUnloaded = false;
+    _restoredIdx = null;
+    _restoredPos = Duration.zero;
+    _restoredDuration = null;
+    _materializing = null;
+    _finalizePlay(endedNaturally: false);
+    _manualSkip = false;
+    _lastManualSeekAt = null;
+    _suppressCrossfadeForCurrentTrack = false;
+    isWave = wave;
+    _lastIndex = null;
+    _activeIdx = null;
+    _activeTrack = null;
+    _playedMs = 0;
+    _lastPosMs = null;
+    _knownDurMs = 0;
+    _finalized = false;
+    _more = more ?? (wave ? smartWave : null);
+    _userQueuedCount = 0;
+    loopKey = null;
+    _preShuffleUpcoming = null;
+    _unshuffledFull = (wave || remote || list.isEmpty) ? null : List<Track>.of(list);
+
+    var working = list;
+    var playIdx = list.isEmpty ? 0 : index.clamp(0, list.length - 1);
+    if (wave || remote || room != null) {
+      shuffleOn.value = false;
+    } else {
+      if (shuffle != null) shuffleOn.value = shuffle;
+      if (shuffleOn.value && list.length > 1) {
+        final rng = math.Random();
+        if (shuffle == true && playIdx == 0) {
+          working = List<Track>.of(list)..shuffle(rng);
+          playIdx = 0;
+        } else {
+          final picked = list[playIdx];
+          final rest = <Track>[
+            for (var k = 0; k < list.length; k++)
+              if (k != playIdx) list[k],
+          ]..shuffle(rng);
+          working = <Track>[picked, ...rest];
+          playIdx = 0;
+        }
+      }
+    }
+
+    if (kIsWeb) await Api.instance.ensureStreamTicket();
+    if (!remote) room?.localQueue(working, playIdx);
+    final start = (playIdx - 5).clamp(0, working.length);
+    final end = (playIdx + _chunk).clamp(0, working.length);
+    final window = working.sublist(start, end);
+    windowStart = start;
+    _gen++;
+    _pending = working.sublist(end);
+    tracks = List.of(window);
+    _counted = null;
+    _items = window.map(toItem).toList();
+    queue.add(List.of(_items));
+    final firstKey = (playIdx - start >= 0 && playIdx - start < window.length)
+        ? '${window[playIdx - start].source}:${window[playIdx - start].id}'
+        : 'empty';
+    _logDiag('queue_load len=${working.length} idx=$playIdx first=$firstKey wave=${wave ? 1 : 0}');
+    try {
+      await _ap.setAudioSources(window.map(_source).toList(), initialIndex: playIdx - start);
+    } catch (e) {
+      _logDiag('set_sources_err [$firstKey]: $e');
+      rethrow;
+    }
+    unawaited(_applySavedEqToDeck(_activeDeck));
+    if (_activeTrack == null && playIdx - start < tracks.length) {
+      _activeIdx = playIdx - start;
+      _activeTrack = tracks[playIdx - start];
+      _knownDurMs = (_activeTrack!.durationSec * 1000).round();
+    }
+    if (_activeTrack != null) {
+      await _applyDeckGain(_activeDeck, _activeTrack, fadeFactor: 1.0);
+      unawaited(_ensureLoudnessHint(_activeTrack!));
+    }
+    if (playIdx - start < _items.length) {
+      mediaItem.add(_items[playIdx - start]);
+    }
+    _prefetchActiveAlbum(_activeTrack);
+    unawaited(_syncLoop());
+    _emitDeckSnapshot();
+    _scheduleSavePlayback();
+    await _ap.play();
+    _schedulePrewarm(playIdx - start);
+    _extend(playIdx - start);
+  }
+
+  Future<void> toggleShuffle() async {
+    if (room != null) {
+      _messenger?.showSnackBar(SnackBar(content: Text(tr('В общей комнате порядок общий'))));
+      return;
+    }
+    _resetPreparedCrossfade();
+    final want = !shuffleOn.value;
+    shuffleOn.value = want;
+    if (tracks.isEmpty) return;
+
+    final gen = ++_gen;
+    _userQueuedCount = 0;
+    final safeIdx = (_currentIdx ?? 0).clamp(0, tracks.length - 1);
+    final cur = tracks[safeIdx];
+    final rng = math.Random();
+
+    List<Track> nextTracks;
+    if (want) {
+      if (_unshuffledFull != null && _unshuffledFull!.length > 1) {
+        var skippedCur = false;
+        nextTracks = <Track>[];
+        for (final t in _unshuffledFull!) {
+          if (!skippedCur && t.source == cur.source && t.id == cur.id) {
+            skippedCur = true;
+            continue;
+          }
+          nextTracks.add(t);
+        }
+        nextTracks.shuffle(rng);
+      } else {
+        final upcoming = <Track>[...tracks.sublist(safeIdx + 1), ..._pending];
+        _preShuffleUpcoming ??= List<Track>.of(upcoming);
+        nextTracks = List<Track>.of(upcoming)..shuffle(rng);
+      }
+    } else {
+      if (_unshuffledFull != null && _unshuffledFull!.isNotEmpty) {
+        final origIdx = _unshuffledFull!.indexWhere((t) => t.source == cur.source && t.id == cur.id);
+        nextTracks = origIdx >= 0 && origIdx + 1 < _unshuffledFull!.length
+            ? List<Track>.of(_unshuffledFull!.sublist(origIdx + 1))
+            : const <Track>[];
+      } else if (_preShuffleUpcoming != null) {
+        final playedKeys = {
+          for (var k = 0; k <= safeIdx; k++) '${tracks[k].source}:${tracks[k].id}',
+        };
+        nextTracks = _preShuffleUpcoming!
+            .where((t) => !playedKeys.contains('${t.source}:${t.id}'))
+            .toList();
+        _preShuffleUpcoming = null;
+      } else {
+        nextTracks = <Track>[...tracks.sublist(safeIdx + 1), ..._pending];
+      }
+    }
+
+    for (var idx = tracks.length - 1; idx > safeIdx; idx--) {
+      if (gen != _gen || room != null || idx >= tracks.length) return;
+      tracks.removeAt(idx);
+      if (idx < _items.length) _items.removeAt(idx);
+      if (!_restoredUnloaded) {
+        try {
+          await _ap.removeAudioSourceAt(idx);
+        } catch (_) {}
+      }
+    }
+    if (gen != _gen || room != null) return;
+
+    final firstChunk = nextTracks.take(_chunk).toList();
+    _pending = nextTracks.skip(_chunk).toList();
+    tracks.addAll(firstChunk);
+    _items.addAll(firstChunk.map(toItem));
+    queue.add(List.of(_items));
+    if (!_restoredUnloaded && firstChunk.isNotEmpty) {
+      await _ap.addAudioSources(firstChunk.map(_source).toList()).catchError((_) {});
+    }
+    _extend(safeIdx);
+    _scheduleSavePlayback();
+  }
+
+  /// Appends pending tracks and triggers lookahead infinite wave / radio refill
+  /// whenever remaining tracks drop <= 8.
+  void _extend(int i) {
+    final ahead = (tracks.length - 1 - i) + _pending.length;
+    if (_pending.isNotEmpty && (tracks.length - 1 - i) <= 8) {
+      final gen = _gen;
+      final next = _pending.take(_chunk).toList();
+      _pending = _pending.sublist(next.length);
+      tracks.addAll(next);
+      _items.addAll(next.map(toItem));
+      queue.add(List.of(_items));
+      if (gen != _gen) return;
+      if (!_restoredUnloaded) {
+        _ap.addAudioSources(next.map(_source).toList()).catchError((Object e) {
+          _logDiag('extend_sources_err: $e');
+        });
+      }
+      _scheduleSavePlayback();
+    }
+    if (!_restoredUnloaded && ahead <= 8) {
+      _fetchMore(i);
+    }
+  }
+
+  /// Endless lookahead refill: keeps >= 8 tracks queued ahead of current playback.
+  Future<void> _fetchMore(int i) async {
+    if (room != null || _loadingMore || tracks.isEmpty || _restoredUnloaded) return;
+    final curIdx = _currentIdx ?? i;
+    final ahead = (tracks.length - 1 - curIdx) + _pending.length;
+    if (ahead > 8) return;
+
+    _loadingMore = true;
+    _lastFetchRetry = DateTime.now();
+    final gen = _gen;
+    final tailKey = '${tracks.last.source}:${tracks.last.id}';
+    try {
+      final fetched = await (_more ?? _radio)();
+      if (gen != _gen) return;
+
+      final fullHave = <String>{
+        for (final t in tracks) _key(t),
+        for (final t in _pending) _key(t),
+      };
+      var fresh = fetched.where((t) => fullHave.add(_key(t))).toList();
+
+      // In multi-hour wave sessions, fall back to deduplicating only the recent 120 tracks
+      // + upcoming items, or fallback to related tracks so endless wave never runs dry.
+      if (fresh.isEmpty && (isWave || _more != null)) {
+        final recentStart = math.max(0, tracks.length - 120);
+        final recentHave = <String>{
+          for (final t in tracks.sublist(recentStart)) _key(t),
+          for (final t in _pending) _key(t),
+        };
+        fresh = fetched.where((t) => recentHave.add(_key(t))).toList();
+      }
+      if (fresh.isEmpty && _more != null && isWave) {
+        final rel = await _radio().catchError((_) => <Track>[]);
+        if (gen != _gen) return;
+        final recentStart = math.max(0, tracks.length - 60);
+        final recentHave = <String>{
+          for (final t in tracks.sublist(recentStart)) _key(t),
+          for (final t in _pending) _key(t),
+        };
+        fresh = rel.where((t) => recentHave.add(_key(t))).toList();
+      }
+
+      if (fresh.isEmpty) {
+        _logDiag('fallback_empty after=$tailKey');
+        return;
+      }
+      _logDiag('fallback_loaded +${fresh.length} (${_more != null ? "wave" : "related"})');
+      if (shuffleOn.value && fresh.length > 1) {
+        fresh.shuffle(math.Random());
+      }
+      _pending.addAll(fresh);
+      if ((tracks.length - 1 - (_currentIdx ?? curIdx)) <= 8) {
+        final addNow = _pending.take(_chunk).toList();
+        _pending = _pending.sublist(addNow.length);
+        tracks.addAll(addNow);
+        _items.addAll(addNow.map(toItem));
+        queue.add(List.of(_items));
+        if (gen == _gen && addNow.isNotEmpty && !_restoredUnloaded) {
+          _ap.addAudioSources(addNow.map(_source).toList()).catchError((Object e) {
+            _logDiag('extend_sources_err: $e');
+          });
+        }
+      }
+      _scheduleSavePlayback();
+    } catch (e) {
+      _logDiag('fallback_retry_err after=$tailKey: $e');
+    } finally {
+      _loadingMore = false;
+    }
+  }
+
+  void _broadcast(PlaybackEvent e) {
+    if (_ap.processingState == ProcessingState.completed && !_finalized && _activeTrack != null) {
+      final prevDurSec = _knownDurMs > 0 ? _knownDurMs / 1000.0 : _activeTrack!.durationSec;
+      final minPlayed = prevDurSec > 0 ? (prevDurSec * 0.5).clamp(5.0, 30.0) : 15.0;
+      _finalizePlay(endedNaturally: (_playedMs / 1000.0) >= minPlayed);
+    }
+    final playing = _ap.playing;
+    playbackState.add(playbackState.value.copyWith(
+      controls: [
+        MediaControl.skipToPrevious,
+        if (playing) MediaControl.pause else MediaControl.play,
+        MediaControl.skipToNext,
+      ],
+      systemActions: const {MediaAction.seek, MediaAction.seekForward, MediaAction.seekBackward},
+      androidCompactActionIndices: const [0, 1, 2],
+      processingState: const {
+        ProcessingState.idle: AudioProcessingState.idle,
+        ProcessingState.loading: AudioProcessingState.loading,
+        ProcessingState.buffering: AudioProcessingState.buffering,
+        ProcessingState.ready: AudioProcessingState.ready,
+        ProcessingState.completed: AudioProcessingState.completed,
+      }[_ap.processingState]!,
+      playing: playing,
+      updatePosition: _ap.position,
+      bufferedPosition: _ap.bufferedPosition,
+      speed: _ap.speed,
+      queueIndex: e.currentIndex,
+    ));
+  }
+
+  @override
+  Future<void> play() {
+    if (_restoredUnloaded) {
+      room?.local('play', positionMs: _restoredPos.inMilliseconds);
+      return _materializeRestored(autoPlay: true);
+    }
+    room?.local('play', positionMs: _ap.position.inMilliseconds);
+    return _ap.play();
+  }
+
+  @override
+  Future<void> pause() async {
+    _cancelCrossfade();
+    if (_restoredUnloaded) {
+      room?.local('pause', positionMs: _restoredPos.inMilliseconds);
+      _pauseRestored();
+      return;
+    }
+    room?.local('pause', positionMs: _ap.position.inMilliseconds);
+    await _ap.pause();
+    _scheduleSavePlayback();
+  }
+
+  final ValueNotifier<bool> fast = ValueNotifier(false);
+  double _speedBeforeHold = 1;
+
+  Future<void> holdFast(bool on) async {
+    if (on == fast.value) return;
+    fast.value = on;
+    if (on) {
+      _speedBeforeHold = _ap.speed;
+      await player.setSpeed(2);
+    } else {
+      await player.setSpeed(_speedBeforeHold);
+    }
+  }
+
+  @override
+  Future<void> seek(Duration position) async {
+    _cancelCrossfade();
+    _resetPreparedCrossfade();
+    if (_restoredUnloaded) {
+      if (tracks.isEmpty) return;
+      final dur = _restoredDuration;
+      final safePos = position <= Duration.zero ? Duration.zero : clampManualSeekPosition(position, dur);
+      _restoredPos = safePos;
+      _lastPosMs = safePos.inMilliseconds;
+      room?.local('seek', positionMs: safePos.inMilliseconds);
+      _posCtrl.add(_restoredPos);
+      _emitRestoredPlaybackState(
+        processingState: _materializing != null ? AudioProcessingState.loading : AudioProcessingState.idle,
+      );
+      _scheduleSavePlayback();
+      return;
+    }
+    final dur = _ap.duration;
+    final safePos = clampManualSeekPosition(position, dur);
+    _lastManualSeekAt = safePos > Duration.zero ? DateTime.now() : null;
+    if (dur != null &&
+        fadeSec > 0 &&
+        safePos > Duration.zero &&
+        (dur - safePos).inMilliseconds <= (fadeSec + 2) * 1000) {
+      _suppressCrossfadeForCurrentTrack = true;
+    } else if (dur != null && (dur - safePos).inMilliseconds > (fadeSec + 4) * 1000) {
+      _suppressCrossfadeForCurrentTrack = false;
+    }
+    _lastPosMs = safePos.inMilliseconds;
+    room?.local('seek', positionMs: safePos.inMilliseconds);
+    await _ap.seek(safePos);
+    _scheduleSavePlayback();
+  }
+
+  @override
+  Future<void> skipToNext() async {
+    _cancelCrossfade();
+    if (_restoredUnloaded) {
+      _stepRestored(1);
+      return;
+    }
+    _manualSkip = true;
+    if (_ap.hasNext) {
+      room?.local('jump', index: globalIndex + 1);
+    } else {
+      _finalizePlay(endedNaturally: false);
+      _manualSkip = false;
+    }
+    await _ap.seekToNext();
+  }
+
+  @override
+  Future<void> skipToPrevious() async {
+    _cancelCrossfade();
+    if (_restoredUnloaded) {
+      if (tracks.isEmpty) return;
+      if (_restoredPos > const Duration(seconds: 3) || !player.hasPrevious) {
+        room?.local('seek', positionMs: 0);
+        _selectRestoredTrack((_restoredIdx ?? 0).clamp(0, tracks.length - 1), pos: Duration.zero);
+      } else {
+        _stepRestored(-1);
+      }
+      return;
+    }
+    if (_ap.position > const Duration(seconds: 3) || !_ap.hasPrevious) {
+      room?.local('seek', positionMs: 0);
+      await _ap.seek(Duration.zero);
+      _scheduleSavePlayback();
+    } else {
+      _manualSkip = true;
+      room?.local('jump', index: globalIndex - 1);
+      await _ap.seekToPrevious();
+    }
+  }
+
+  @override
+  Future<void> skipToQueueItem(int index) async {
+    _cancelCrossfade();
+    if (_restoredUnloaded) {
+      if (tracks.isEmpty) return;
+      final target = index.clamp(0, tracks.length - 1);
+      if (_materializing != null) {
+        _gen++;
+        _materializing = null;
+      }
+      room?.local('jump', index: windowStart + target);
+      _selectRestoredTrack(target, pos: Duration.zero);
+      _extend(target);
+      return;
+    }
+    if (index != _ap.currentIndex) _manualSkip = true;
+    room?.local('jump', index: windowStart + index);
+    await _ap.seek(Duration.zero, index: index);
+    _scheduleSavePlayback();
+  }
+
+  // ───────────────────────── Android Auto (MediaBrowserService)
+
+  static const _rootId = AudioService.browsableRootId;
+  static const _waveId = 'poly:wave';
+  static const _favId = 'poly:fav';
+  static const _playFavId = 'poly:play_fav';
+  static const _playlistsId = 'poly:playlists';
+  static const _recentId = 'poly:recent';
+
+  final Map<String, (List<Track> list, int idx, bool shuffle)> _autoPlayMap = {};
+
+  MediaItem _autoTrackItem(String mediaId, Track t, List<Track> list, int idx) {
+    _autoPlayMap[mediaId] = (list, idx, false);
+    return MediaItem(
+      id: mediaId,
+      title: t.title,
+      artist: t.artist,
+      artUri: t.artwork == null ? null : Uri.tryParse(t.artwork!),
+      duration: t.durationSec > 0 ? Duration(milliseconds: (t.durationSec * 1000).round()) : null,
+      playable: true,
+      extras: {'source': t.source, 'id': t.id},
+    );
+  }
+
+  @override
+  Future<List<MediaItem>> getChildren(String parentMediaId, [Map<String, dynamic>? options]) async {
+    try {
+      if (parentMediaId == _rootId || parentMediaId == 'root') {
+        return [
+          MediaItem(
+            id: _waveId,
+            title: tr('Моя волна'),
+            displaySubtitle: tr('Бесконечный поток под твой вкус'),
+            playable: true,
+          ),
+          MediaItem(
+            id: _favId,
+            title: tr('Любимое'),
+            playable: false,
+          ),
+          MediaItem(
+            id: _playlistsId,
+            title: tr('Плейлисты'),
+            playable: false,
+          ),
+          MediaItem(
+            id: _recentId,
+            title: tr('Недавнее'),
+            playable: false,
+          ),
+        ];
+      }
+      if (parentMediaId == _favId) {
+        final favs = await favorites().catchError((_) => <Track>[]);
+        if (favs.isEmpty) return const [];
+        return [
+          MediaItem(
+            id: _playFavId,
+            title: tr('Перемешать любимое'),
+            displaySubtitle: '${favs.length}',
+            playable: true,
+          ),
+          for (var i = 0; i < favs.length; i++)
+            _autoTrackItem('poly:track:fav:$i', favs[i], favs, i),
+        ];
+      }
+      if (parentMediaId == _playlistsId) {
+        final pls = await playlists().catchError((_) => <PlaylistInfo>[]);
+        return [
+          for (final p in pls)
+            MediaItem(
+              id: 'poly:pl:${p.id}',
+              title: p.name,
+              displaySubtitle: '${p.tracks.length}',
+              artUri: p.tracks.isNotEmpty && p.tracks.first.artwork != null ? Uri.tryParse(p.tracks.first.artwork!) : null,
+              playable: false,
+            ),
+        ];
+      }
+      if (parentMediaId.startsWith('poly:pl:')) {
+        final plId = parentMediaId.substring('poly:pl:'.length);
+        final pls = await playlists().catchError((_) => <PlaylistInfo>[]);
+        final p = pls.where((x) => x.id == plId).firstOrNull;
+        if (p == null || p.tracks.isEmpty) return const [];
+        return [
+          MediaItem(
+            id: 'poly:play_pl:${p.id}',
+            title: tr('Слушать'),
+            displaySubtitle: p.name,
+            playable: true,
+          ),
+          for (var i = 0; i < p.tracks.length; i++)
+            _autoTrackItem('poly:track:pl:${p.id}:$i', p.tracks[i], p.tracks, i),
+        ];
+      }
+      if (parentMediaId == _recentId) {
+        final hist = await listenHistory().catchError((_) => <(Track, DateTime)>[]);
+        final tracksList = [for (final e in hist.take(50)) e.$1];
+        return [
+          for (var i = 0; i < tracksList.length; i++)
+            _autoTrackItem('poly:track:recent:$i', tracksList[i], tracksList, i),
+        ];
+      }
+    } catch (_) {}
+    return const [];
+  }
+
+  @override
+  Future<MediaItem?> getMediaItem(String mediaId) async {
+    final hit = _autoPlayMap[mediaId];
+    if (hit != null && hit.$2 < hit.$1.length) {
+      return _autoTrackItem(mediaId, hit.$1[hit.$2], hit.$1, hit.$2);
+    }
+    return null;
+  }
+
+  @override
+  Future<void> playFromMediaId(String mediaId, [Map<String, dynamic>? extras]) async {
+    if (mediaId == _waveId) {
+      final list = await smartWave().catchError((_) => <Track>[]);
+      if (list.isNotEmpty) {
+        await playList(list, 0, more: smartWave, wave: true);
+      }
+      return;
+    }
+    if (mediaId == _playFavId) {
+      final favs = await favorites().catchError((_) => <Track>[]);
+      if (favs.isNotEmpty) {
+        await playList(favs, 0, shuffle: true);
+      }
+      return;
+    }
+    if (mediaId.startsWith('poly:play_pl:')) {
+      final plId = mediaId.substring('poly:play_pl:'.length);
+      final pls = await playlists().catchError((_) => <PlaylistInfo>[]);
+      final p = pls.where((x) => x.id == plId).firstOrNull;
+      if (p != null && p.tracks.isNotEmpty) {
+        await playList(p.tracks, 0, shuffle: false);
+      }
+      return;
+    }
+    final mapped = _autoPlayMap[mediaId];
+    if (mapped != null && mapped.$1.isNotEmpty) {
+      await playList(mapped.$1, mapped.$2, shuffle: mapped.$3);
+      return;
+    }
+    if (mediaId.startsWith('poly:track:fav:')) {
+      final idx = int.tryParse(mediaId.split(':').last) ?? 0;
+      final favs = await favorites().catchError((_) => <Track>[]);
+      if (favs.isNotEmpty) await playList(favs, idx.clamp(0, favs.length - 1));
+    } else if (mediaId.startsWith('poly:track:pl:')) {
+      final rest = mediaId.substring('poly:track:pl:'.length);
+      final sep = rest.lastIndexOf(':');
+      if (sep > 0) {
+        final plId = rest.substring(0, sep);
+        final idx = int.tryParse(rest.substring(sep + 1)) ?? 0;
+        final pls = await playlists().catchError((_) => <PlaylistInfo>[]);
+        final p = pls.where((x) => x.id == plId).firstOrNull;
+        if (p != null && p.tracks.isNotEmpty) {
+          await playList(p.tracks, idx.clamp(0, p.tracks.length - 1));
+        }
+      }
+    } else if (mediaId.startsWith('poly:track:recent:')) {
+      final idx = int.tryParse(mediaId.split(':').last) ?? 0;
+      final hist = await listenHistory().catchError((_) => <(Track, DateTime)>[]);
+      final list = [for (final e in hist) e.$1];
+      if (list.isNotEmpty) await playList(list, idx.clamp(0, list.length - 1));
+    }
+  }
+
+  @override
+  Future<List<MediaItem>> search(String query, [Map<String, dynamic>? extras]) async {
+    final q = query.trim();
+    if (q.isEmpty) return getChildren(_waveId);
+    try {
+      final list = await coreSearch(q);
+      return [
+        for (var i = 0; i < list.length && i < 20; i++)
+          _autoTrackItem('poly:search:$i', list[i], list, i),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<List<Track>> coreSearch(String q) => core_api.search(query: q);
+
+  @override
+  Future<void> playFromSearch(String query, [Map<String, dynamic>? extras]) async {
+    final q = query.trim();
+    if (q.isEmpty) {
+      await playFromMediaId(_waveId);
+      return;
+    }
+    try {
+      final list = await coreSearch(q);
+      if (list.isNotEmpty) {
+        await playList(list, 0);
+      }
+    } catch (_) {}
+  }
+
+  /// «Слушать по кругу»: the track to repeat after it finishes (null = off).
+  String? loopKey;
+  bool _loopAll = false;
+
+  bool loopOn(Track t) => loopKey != null && loopKey == '${t.source}:${t.id}';
+
+  Future<void> setLoopOne(Track t, {bool? on}) async {
+    final key = '${t.source}:${t.id}';
+    loopKey = on ?? loopKey != key ? key : null;
+    if (loopKey != null) _loopAll = false;
+    await _syncLoop();
+    _scheduleSavePlayback();
+  }
+
+  Future<void> cycleRepeat() async {
+    final cur = _effectiveLoopMode;
+    if (cur == LoopMode.off) {
+      _loopAll = true;
+      loopKey = null;
+      if (!_restoredUnloaded) await _ap.setLoopMode(LoopMode.all);
+      _loopModeCtrl.add(LoopMode.all);
+    } else if (cur == LoopMode.all) {
+      _loopAll = false;
+      final track = current;
+      loopKey = track != null ? _key(track) : '__one__';
+      if (!_restoredUnloaded) await _ap.setLoopMode(LoopMode.one);
+      _loopModeCtrl.add(LoopMode.one);
+    } else {
+      _loopAll = false;
+      loopKey = null;
+      if (!_restoredUnloaded) await _ap.setLoopMode(LoopMode.off);
+      _loopModeCtrl.add(LoopMode.off);
+    }
+    _scheduleSavePlayback();
+  }
+
+  Future<void> _syncLoop() async {
+    final i = _currentIdx;
+    final t = i != null && i >= 0 && i < tracks.length ? tracks[i] : null;
+    final LoopMode want;
+    if (loopKey != null && (loopKey == '__one__' || (t != null && loopKey == '${t.source}:${t.id}'))) {
+      want = LoopMode.one;
+    } else if (_loopAll) {
+      want = LoopMode.all;
+    } else {
+      want = LoopMode.off;
+    }
+    if (_restoredUnloaded) {
+      _loopModeCtrl.add(want);
+      return;
+    }
+    if (_ap.loopMode != want) {
+      await _ap.setLoopMode(want);
+      _loopModeCtrl.add(want);
+    }
+  }
+
+  Future<void> syncRemoteQueue(List<Track> q, int idx) async {
+    if (q.isEmpty) return;
+    _cancelCrossfade();
+    _resetPreparedCrossfade();
+    final targetIdx = idx.clamp(0, q.length - 1);
+    final cur = current;
+    final curPlayerIdx = _ap.currentIndex;
+    if (_restoredUnloaded || cur == null || curPlayerIdx == null || _key(cur) != _key(q[targetIdx])) {
+      await playList(q, targetIdx, remote: true);
+      return;
+    }
+
+    final gen = ++_gen;
+    _userQueuedCount = 0;
+    final safeIdx = curPlayerIdx.clamp(0, tracks.length - 1);
+    if (tracks.length > safeIdx + 1) {
+      try {
+        await _ap.removeAudioSourceRange(safeIdx + 1, tracks.length);
+      } catch (_) {
+        for (var k = tracks.length - 1; k > safeIdx; k--) {
+          try {
+            await _ap.removeAudioSourceAt(k);
+          } catch (_) {}
+        }
+      }
+    }
+    if (gen != _gen) return;
+
+    final wantStart = (targetIdx - 5).clamp(0, targetIdx);
+    final wantPrefix = q.sublist(wantStart, targetIdx);
+    final curPrefix = tracks.sublist(0, safeIdx);
+    final samePrefix = curPrefix.length == wantPrefix.length &&
+        curPrefix.indexed.every((e) => _key(e.$2) == _key(wantPrefix[e.$1]));
+    var newSafeIdx = safeIdx;
+    if (!samePrefix) {
+      if (safeIdx > 0) {
+        try {
+          await _ap.removeAudioSourceRange(0, safeIdx);
+        } catch (_) {
+          for (var k = safeIdx - 1; k >= 0; k--) {
+            try {
+              await _ap.removeAudioSourceAt(k);
+            } catch (_) {}
+          }
+        }
+      }
+      if (gen != _gen) return;
+      if (wantPrefix.isNotEmpty) {
+        if (kIsWeb) await Api.instance.ensureStreamTicket();
+        if (gen != _gen) return;
+        await _ap.insertAudioSources(0, wantPrefix.map(_source).toList()).catchError((_) {});
+      }
+      newSafeIdx = wantPrefix.length;
+      windowStart = wantStart;
+    } else {
+      windowStart = targetIdx - safeIdx;
+    }
+
+    final afterAll = q.sublist(targetIdx + 1);
+    final firstChunk = afterAll.take(_chunk).toList();
+    _pending = afterAll.skip(_chunk).toList();
+    final keptPrefix = samePrefix ? curPrefix : wantPrefix;
+    final curTrack = tracks[safeIdx];
+    tracks = <Track>[...keptPrefix, curTrack, ...firstChunk];
+    _activeIdx = newSafeIdx;
+    _lastIndex = newSafeIdx;
+    if (_counted != null) _counted = newSafeIdx;
+    _items = tracks.map(toItem).toList();
+    queue.add(List.of(_items));
+    if (firstChunk.isNotEmpty) {
+      if (kIsWeb) await Api.instance.ensureStreamTicket();
+      if (gen != _gen) return;
+      await _ap.addAudioSources(firstChunk.map(_source).toList()).catchError((_) {});
+    }
+  }
+
+  Future<void> playNext(List<Track> add) async {
+    if (add.isEmpty) return;
+    _resetPreparedCrossfade();
+    if (room != null) {
+      final playable = [for (final t in add) if (t.source != 'local') _trackJson(t)];
+      if (playable.isEmpty) {
+        _messenger?.showSnackBar(SnackBar(content: Text(tr('Файлы с телефона недоступны в общей комнате'))));
+        return;
+      }
+      await room!.send('add', {'tracks': playable, 'position': 'next'});
+      return;
+    }
+    if (tracks.isEmpty) {
+      await playList(add, 0);
+      return;
+    }
+    await _insertUpcomingLocal(add, next: true);
+    final idx = _currentIdx;
+    if (!_restoredUnloaded && idx != null) _schedulePrewarm(idx);
+  }
+
+  Future<void> addToQueue(List<Track> add, {bool afterNextInRoom = false}) async {
+    if (add.isEmpty) return;
+    _resetPreparedCrossfade();
+    if (room != null) {
+      final playable = [for (final t in add) if (t.source != 'local') _trackJson(t)];
+      if (playable.isEmpty) {
+        _messenger?.showSnackBar(SnackBar(content: Text(tr('Файлы с телефона недоступны в общей комнате'))));
+        return;
+      }
+      await room!.send('add', {
+        'tracks': playable,
+        'position': afterNextInRoom ? 'after_next' : 'end',
+      });
+      return;
+    }
+    if (tracks.isEmpty) {
+      await playList(add, 0);
+      return;
+    }
+    await _insertUpcomingLocal(add, next: false);
+  }
+
+  Future<void> _insertUpcomingLocal(List<Track> add, {required bool next}) async {
+    final gen = ++_gen;
+    if (kIsWeb && !_restoredUnloaded) await Api.instance.ensureStreamTicket();
+    if (gen != _gen || room != null || tracks.isEmpty) return;
+
+    final safeIdx = (_currentIdx ?? 0).clamp(0, tracks.length - 1);
+    final loadedAfter = tracks.length - (safeIdx + 1);
+    final totalAfter = loadedAfter + _pending.length;
+    final offset = next ? 0 : _userQueuedCount.clamp(0, totalAfter);
+
+    if (offset <= loadedAfter && loadedAfter + add.length <= _chunk * 2) {
+      final insertAt = (safeIdx + 1 + offset).clamp(0, tracks.length);
+      tracks.insertAll(insertAt, add);
+      _items.insertAll(insertAt, add.map(toItem));
+      _userQueuedCount += add.length;
+      queue.add(List.of(_items));
+      if (!_restoredUnloaded) {
+        await _ap.insertAudioSources(insertAt, add.map(_source).toList()).catchError((_) {});
+      }
+      _scheduleSavePlayback();
+      return;
+    }
+
+    final upcoming = <Track>[...tracks.sublist(safeIdx + 1), ..._pending];
+    upcoming.insertAll(offset.clamp(0, upcoming.length), add);
+    _userQueuedCount += add.length;
+    if (!_restoredUnloaded && tracks.length > safeIdx + 1) {
+      try {
+        await _ap.removeAudioSourceRange(safeIdx + 1, tracks.length);
+      } catch (_) {
+        for (var idx = tracks.length - 1; idx > safeIdx; idx--) {
+          try {
+            await _ap.removeAudioSourceAt(idx);
+          } catch (_) {}
+        }
+      }
+    }
+    if (gen != _gen || room != null) return;
+    final firstChunk = upcoming.take(_chunk).toList();
+    _pending = upcoming.skip(_chunk).toList();
+    tracks = <Track>[...tracks.sublist(0, safeIdx + 1), ...firstChunk];
+    _items = tracks.map(toItem).toList();
+    queue.add(List.of(_items));
+    if (!_restoredUnloaded && firstChunk.isNotEmpty) {
+      await _ap.addAudioSources(firstChunk.map(_source).toList()).catchError((_) {});
+    }
+    _scheduleSavePlayback();
+  }
+
+  void removePendingWhere(bool Function(Track) test) {
+    final before = _pending.length;
+    _pending.removeWhere(test);
+    if (_pending.length != before) _scheduleSavePlayback();
+  }
+
+  Future<void> removeUpcomingWhere(bool Function(Track) test) async {
+    if (room != null) return;
+    _resetPreparedCrossfade();
+    final beforePending = _pending.length;
+    _pending.removeWhere(test);
+    var changed = _pending.length != beforePending;
+    if (tracks.isEmpty) return;
+    final gen = _gen;
+    final safeIdx = (_currentIdx ?? 0).clamp(0, tracks.length - 1);
+    for (var idx = tracks.length - 1; idx > safeIdx; idx--) {
+      if (gen != _gen || room != null || idx >= tracks.length) return;
+      if (test(tracks[idx])) {
+        if (idx <= safeIdx + _userQueuedCount && _userQueuedCount > 0) {
+          _userQueuedCount--;
+        }
+        tracks.removeAt(idx);
+        if (idx < _items.length) _items.removeAt(idx);
+        changed = true;
+        if (!_restoredUnloaded) {
+          try {
+            await _ap.removeAudioSourceAt(idx);
+          } catch (_) {}
+        }
+      }
+    }
+    if (changed && gen == _gen && room == null) {
+      queue.add(List.of(_items));
+      _scheduleSavePlayback();
+    }
+  }
+
+  Future<void> rebuildWaveQueue(Future<List<Track>> Function() fetcher) async {
+    if (room != null || !isWave || tracks.isEmpty) return;
+    _resetPreparedCrossfade();
+    final gen = _gen;
+    try {
+      final fresh = await fetcher();
+      if (gen != _gen || room != null || !isWave || fresh.isEmpty || tracks.isEmpty) return;
+      final safeIdx = (_currentIdx ?? 0).clamp(0, tracks.length - 1);
+      final keepEnd = (safeIdx + 1 + _userQueuedCount).clamp(0, tracks.length);
+      final keepTracks = tracks.sublist(0, keepEnd);
+      final keepKeys = {for (final t in keepTracks) '${t.source}:${t.id}'};
+      final nextTracks = fresh.where((t) => keepKeys.add('${t.source}:${t.id}')).toList();
+      if (nextTracks.isEmpty) return;
+      if (!_restoredUnloaded) {
+        for (var idx = tracks.length - 1; idx >= keepEnd; idx--) {
+          if (gen != _gen || room != null || !isWave) return;
+          try {
+            await _ap.removeAudioSourceAt(idx);
+          } catch (_) {}
+        }
+      }
+      if (gen != _gen || room != null || !isWave) return;
+      final firstChunk = nextTracks.take(_chunk).toList();
+      tracks = [...keepTracks, ...firstChunk];
+      _pending = nextTracks.skip(_chunk).toList();
+      _items = tracks.map(toItem).toList();
+      queue.add(List.of(_items));
+      if (!_restoredUnloaded && firstChunk.isNotEmpty) {
+        await _ap.addAudioSources(firstChunk.map(_source).toList()).catchError((_) {});
+      }
+      if (!_restoredUnloaded) _schedulePrewarm(safeIdx);
+      _extend(safeIdx);
+      _scheduleSavePlayback();
+    } catch (_) {}
+  }
+
+  @override
+  Future<void> stop() async {
+    _cancelCrossfade();
+    _resetPreparedCrossfade();
+    _cancelPrewarm();
+    _prefetchActiveAlbum(null);
+    _stallTimer?.cancel();
+    _stallTimer = null;
+    _bufferingSince = null;
+    _finalizePlay(endedNaturally: false);
+    _manualSkip = false;
+    _userQueuedCount = 0;
+    if (_restoredUnloaded) {
+      if (_materializing != null) {
+        _gen++;
+        _materializing = null;
+      }
+      _restoredPos = Duration.zero;
+      _lastPosMs = 0;
+      _posCtrl.add(Duration.zero);
+      _playingCtrl.add(false);
+      _emitRestoredPlaybackState(processingState: AudioProcessingState.idle);
+      await super.stop();
+      return;
+    }
+    await _ap.stop();
+    _playingCtrl.add(false);
+    await super.stop();
+  }
+}

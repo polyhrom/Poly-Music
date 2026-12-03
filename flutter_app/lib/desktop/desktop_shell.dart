@@ -1,0 +1,4499 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/gestures.dart' show DragStartBehavior;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../ambient_pulse.dart';
+import '../anim_settings.dart'
+    show AnimPausePolicy, animPausePolicy, isAnimationsOff;
+import '../api.dart';
+import '../app_gradient.dart' show AppGradient, appGradient;
+import '../art.dart';
+import '../audio.dart' show PolyAudioHandler;
+import '../avatar.dart';
+import '../confirm_dialog.dart';
+import '../feedback_sheet.dart' show showDesktopFeedbackDialog;
+import '../history.dart' show historyVersion, listenHistory;
+import '../i18n.dart';
+import '../library_page.dart' show playlistsVersion;
+import '../main.dart' show audio;
+import '../maintenance.dart' show MaintenanceBanner, MaintenanceController;
+import '../notifications.dart' show initNotifications, unreadNotifications;
+import '../player_extras.dart' show PillSwitch, favoritesVersion;
+import '../profile_model.dart' show ProfileUser;
+import '../profile_page.dart' show profileVersion;
+import '../profile_view.dart' show relTime;
+import '../settings_page.dart' show tick;
+import '../silk_wave.dart'
+    show DesktopCrossPaneSilkWaveOverlay, DesktopWaveBridge;
+import '../shared_playlist_page.dart' show sharePlaylist;
+import '../smart_wave.dart' show toggleTrackFavoriteWithWave;
+import '../social.dart' show loadFriends;
+import '../src/rust/api/core.dart';
+import '../src/rust/api/library.dart';
+import '../sync.dart' show scheduleSync, syncVersion;
+import '../theme.dart' show polyFontFallback;
+import '../tile_order.dart' show TileOrder;
+import '../together.dart' show Together, joinRoom;
+import '../wave_collection_page.dart' show DesktopWaveCollectionView;
+import '../wave_collections.dart' show WaveCollection;
+import 'desktop_account_view.dart';
+import 'desktop_dialogs.dart' show desktopSolidDialogTheme;
+import 'desktop_fullscreen_player.dart';
+import 'desktop_history_view.dart';
+import 'desktop_home_view.dart';
+import 'desktop_library_view.dart';
+import 'desktop_motion.dart';
+import 'desktop_notifications_view.dart';
+import 'desktop_player_bar.dart';
+import 'desktop_progress_bar.dart' show DesktopPlayerBarBus;
+import 'desktop_profile_view.dart';
+import 'desktop_search_and_detail_views.dart';
+import 'desktop_settings_view.dart';
+import 'desktop_side_panel.dart';
+import 'desktop_theme_tokens.dart';
+import 'desktop_week_view.dart';
+import 'win_platform_service.dart' show WinPlatformService;
+
+/// Opens the desktop «Слушать вместе» lobby modal matching `/desktop`'s dialog.
+Future<void> showDesktopTogetherDialog(BuildContext context) {
+  return showDialog<void>(
+    context: context,
+    builder: (ctx) => Theme(
+      data: desktopSolidDialogTheme(ctx),
+      child: ValueListenableBuilder<Map<String, dynamic>?>(
+        valueListenable: Together.instance.room,
+        builder: (ctx, room, _) {
+          final inRoom = room != null;
+          return Dialog(
+            backgroundColor: DesktopTokens.dialogSurface(ctx),
+            surfaceTintColor: Colors.transparent,
+            shape: DesktopTokens.dialogShape(ctx),
+            clipBehavior: Clip.antiAlias,
+            child: ConstrainedBox(
+              constraints: inRoom
+                  ? const BoxConstraints(maxWidth: 680, maxHeight: 620)
+                  : const BoxConstraints(maxWidth: 500),
+              child: const _DesktopTogetherView(inDialog: true),
+            ),
+          );
+        },
+      ),
+    ),
+  );
+}
+
+/// Core 3-column + bottom-dock desktop shell mirroring `/desktop` for Windows.
+class DesktopShell extends StatefulWidget {
+  const DesktopShell({super.key});
+
+  @override
+  State<DesktopShell> createState() => _DesktopShellState();
+}
+
+class _DesktopShellState extends State<DesktopShell> {
+  final DesktopNavController _nav = DesktopNavController();
+  final FocusNode _shellFocus = FocusNode(debugLabel: 'DesktopShellFocus');
+  final FocusNode _searchFocus = FocusNode(debugLabel: 'DesktopSearchFocus');
+  final TextEditingController _searchCtrl = TextEditingController();
+  final Object _searchTapGroup = Object();
+
+  static final RegExp _quickNonWordRe = RegExp(
+    r'[^\p{L}\p{N}]+',
+    unicode: true,
+  );
+
+  final Map<DesktopNavTab, GlobalKey> _navKeys = {
+    for (final t in DesktopNavTab.values) t: GlobalKey(),
+  };
+  final GlobalKey _panesStackKey = GlobalKey();
+  final Map<String, GlobalKey> _playlistKeys = <String, GlobalKey>{};
+
+  static const double _minMainPaneWidth = 460.0;
+
+  static ({
+    double navWidth,
+    double sideWidth,
+    double maxNavWidth,
+    double maxSideWidth,
+  }) _computePaneLayout({
+    required double logicalWidth,
+    required bool compactNav,
+    required bool navOpen,
+    required bool sideOpen,
+    required double desiredNavWidth,
+    required double desiredSideWidth,
+  }) {
+    final avail = math.max(0.0, logicalWidth - DesktopTokens.shellPadding * 2);
+    final navGap = navOpen ? DesktopTokens.shellGap : 0.0;
+    final sideGap = sideOpen ? DesktopTokens.shellGap : 0.0;
+    final budget = math.max(0.0, avail - _minMainPaneWidth - navGap - sideGap);
+
+    var navW = compactNav
+        ? DesktopTokens.navCompactWidth
+        : desiredNavWidth
+            .clamp(DesktopTokens.navMinWidth, DesktopTokens.navMaxWidth)
+            .toDouble();
+    var sideW = desiredSideWidth
+        .clamp(DesktopTokens.sideMinWidth, DesktopTokens.sideMaxWidth)
+        .toDouble();
+
+    if (navOpen && sideOpen) {
+      var excess = (navW + sideW) - budget;
+      if (excess > 0) {
+        final sideReducible = math.max(0.0, sideW - DesktopTokens.sideMinWidth);
+        final sideCut = math.min(excess, sideReducible);
+        sideW -= sideCut;
+        excess -= sideCut;
+      }
+      if (excess > 0 && !compactNav) {
+        final navReducible = math.max(0.0, navW - DesktopTokens.navMinWidth);
+        final navCut = math.min(excess, navReducible);
+        navW -= navCut;
+      }
+      final maxNavW = compactNav
+          ? DesktopTokens.navCompactWidth
+          : (budget - sideW)
+              .clamp(DesktopTokens.navMinWidth, DesktopTokens.navMaxWidth)
+              .toDouble();
+      final maxSideW = (budget - navW)
+          .clamp(DesktopTokens.sideMinWidth, DesktopTokens.sideMaxWidth)
+          .toDouble();
+      return (
+        navWidth: navW,
+        sideWidth: sideW,
+        maxNavWidth: maxNavW,
+        maxSideWidth: maxSideW,
+      );
+    }
+
+    if (navOpen) {
+      final maxNavW = compactNav
+          ? DesktopTokens.navCompactWidth
+          : budget
+              .clamp(DesktopTokens.navMinWidth, DesktopTokens.navMaxWidth)
+              .toDouble();
+      if (!compactNav) {
+        navW = navW.clamp(DesktopTokens.navMinWidth, maxNavW).toDouble();
+      }
+      return (
+        navWidth: navW,
+        sideWidth: sideW,
+        maxNavWidth: maxNavW,
+        maxSideWidth: DesktopTokens.sideMaxWidth,
+      );
+    }
+
+    if (sideOpen) {
+      final maxSideW = budget
+          .clamp(DesktopTokens.sideMinWidth, DesktopTokens.sideMaxWidth)
+          .toDouble();
+      sideW = sideW.clamp(DesktopTokens.sideMinWidth, maxSideW).toDouble();
+      return (
+        navWidth: navW,
+        sideWidth: sideW,
+        maxNavWidth: DesktopTokens.navMaxWidth,
+        maxSideWidth: maxSideW,
+      );
+    }
+
+    return (
+      navWidth: navW,
+      sideWidth: sideW,
+      maxNavWidth: DesktopTokens.navMaxWidth,
+      maxSideWidth: DesktopTokens.sideMaxWidth,
+    );
+  }
+
+  List<PlaylistInfo> _playlists = const [];
+  List<String> _suggestions = const [];
+  List<Track> _quickTracks = const [];
+  Set<String> _likedTrackKeys = const {};
+  bool _showSuggestions = false;
+  bool _sideInitDone = false;
+  bool _draggingNav = false;
+  bool _draggingSide = false;
+  double _dragNavWidth = DesktopTokens.navWidth;
+  double _dragSideWidth = DesktopTokens.sideWidth;
+  Timer? _suggestDebounce;
+  Timer? _quickTrackDebounce;
+  List<Track>? _cachedFavorites;
+  List<Track>? _cachedHistory;
+  Future<void>? _localPoolFuture;
+  int _suggestGen = 0;
+  int _searchSubmitSeq = 0;
+  bool _syncingSearchText = false;
+  String? _lastAmbientArt;
+  StreamSubscription<MediaItem?>? _mediaSub;
+
+  bool get _isWidgetTest =>
+      WidgetsBinding.instance.runtimeType.toString().contains('Test');
+
+  PolyAudioHandler? get _safeAudio {
+    try {
+      return audio;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    DesktopWaveBridge.shellPanesKey = _panesStackKey;
+    unawaited(initDesktopUiZoom());
+    unawaited(_nav.loadPersistedState());
+    _nav.addListener(_onNavChanged);
+    _searchFocus.addListener(_onSearchFocusChanged);
+    HardwareKeyboard.instance.addHandler(_handleHardwareKey);
+    playlistsVersion.addListener(_loadPlaylists);
+    syncVersion.addListener(_loadPlaylists);
+    favoritesVersion.addListener(_invalidateLocalTrackCache);
+    historyVersion.addListener(_invalidateLocalTrackCache);
+    syncVersion.addListener(_invalidateLocalTrackCache);
+    unawaited(_loadPlaylists());
+
+    final a = _safeAudio;
+    if (a != null) {
+      _lastAmbientArt = _resolveCurrentArt(a);
+      _mediaSub = a.mediaItem.listen((_) {
+        if (!mounted) return;
+        final nextArt = _resolveCurrentArt(a);
+        if (nextArt != _lastAmbientArt) {
+          setState(() => _lastAmbientArt = nextArt);
+        }
+      });
+    }
+
+    if (!_isWidgetTest) {
+      MaintenanceController.instance.startMonitoring();
+      Together.instance.onClosed = () {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(tr('Комната закрыта'))),
+          );
+        }
+      };
+      initNotifications(onOpen: _handleNotificationPayload).catchError((_) {});
+    }
+  }
+
+  void _handleNotificationPayload(String payload) {
+    if (!mounted) return;
+    if (payload == 'update') {
+      _hideSuggestions();
+      if (_nav.tab != DesktopNavTab.settings || _nav.activePlaylistId != null) {
+        _syncSearchText('');
+        _nav.setSearchQuery('');
+      }
+      unawaited(WinPlatformService.instance.showMainWindow());
+      _nav.openSettingsUpdates();
+    } else if (payload.startsWith('u:')) {
+      _nav.openUserProfileView(payload.substring(2));
+    } else if (payload.startsWith('r:')) {
+      joinRoom(context, payload.substring(2)).then((_) {
+        if (mounted && Together.instance.room.value != null) {
+          _selectTab(DesktopNavTab.together);
+        }
+      });
+    } else if (payload.startsWith('p:')) {
+      _nav.openSharedPlaylistView(payload.substring(2));
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_sideInitDone) {
+      _sideInitDone = true;
+      if (_nav.rightSideEnabled &&
+          MediaQuery.sizeOf(context).width >= 1240 &&
+          _nav.sideMode == DesktopSideMode.none) {
+        _nav.setSideMode(DesktopSideMode.queue);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    if (DesktopWaveBridge.shellPanesKey == _panesStackKey) {
+      DesktopWaveBridge.shellPanesKey = null;
+      DesktopWaveBridge.clear();
+    }
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
+    _suggestDebounce?.cancel();
+    _quickTrackDebounce?.cancel();
+    _mediaSub?.cancel();
+    playlistsVersion.removeListener(_loadPlaylists);
+    syncVersion.removeListener(_loadPlaylists);
+    favoritesVersion.removeListener(_invalidateLocalTrackCache);
+    historyVersion.removeListener(_invalidateLocalTrackCache);
+    syncVersion.removeListener(_invalidateLocalTrackCache);
+    _nav.removeListener(_onNavChanged);
+    _searchFocus.removeListener(_onSearchFocusChanged);
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
+    _shellFocus.dispose();
+    _nav.dispose();
+    super.dispose();
+  }
+
+  String? _resolveCurrentArt(PolyAudioHandler a) {
+    try {
+      return a.mediaItem.valueOrNull?.artUri?.toString() ?? a.current?.artwork;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _loadPlaylists() async {
+    try {
+      await TileOrder.instance.load().catchError((_) {});
+      final raw = await playlists();
+      final orderMap = <String, int>{
+        for (var i = 0; i < TileOrder.instance.order.length; i++)
+          TileOrder.instance.order[i]: i,
+      };
+      final list = List<PlaylistInfo>.of(raw)
+        ..sort((a, b) => (orderMap[a.id] ?? 9999).compareTo(orderMap[b.id] ?? 9999));
+      if (!mounted) return;
+      setState(() {
+        _playlists = list;
+        final validIds = {for (final p in list) p.id};
+        _playlistKeys.removeWhere((k, _) => !validIds.contains(k));
+        for (final p in list) {
+          _playlistKeys.putIfAbsent(p.id, GlobalKey.new);
+        }
+      });
+    } catch (_) {}
+  }
+
+  void _onNavChanged() {
+    if (!mounted) return;
+    if (_nav.tab == DesktopNavTab.player) {
+      if (_showSuggestions || _suggestions.isNotEmpty || _quickTracks.isNotEmpty) {
+        _hideSuggestions();
+      }
+      if (_searchFocus.hasFocus) {
+        _searchFocus.unfocus();
+      }
+    }
+    if (_nav.searchQuery != _searchCtrl.text && !_syncingSearchText) {
+      _syncingSearchText = true;
+      _searchCtrl.value = TextEditingValue(
+        text: _nav.searchQuery,
+        selection: TextSelection.collapsed(offset: _nav.searchQuery.length),
+      );
+      _syncingSearchText = false;
+    }
+    if (_showSuggestions) {
+      setState(() {});
+    }
+  }
+
+  void _onSearchFocusChanged() {
+    if (!_searchFocus.hasFocus && _showSuggestions) {
+      setState(() => _showSuggestions = false);
+    } else if (_searchFocus.hasFocus &&
+        !_isLocalSearchContext &&
+        (_suggestions.isNotEmpty || _quickTracks.isNotEmpty) &&
+        !_showSuggestions) {
+      setState(() => _showSuggestions = true);
+    } else if (mounted) {
+      setState(() {});
+    }
+  }
+
+  bool get _isLocalSearchContext =>
+      _nav.tab == DesktopNavTab.library ||
+      _nav.tab == DesktopNavTab.favorites ||
+      _nav.tab == DesktopNavTab.history;
+
+  void _invalidateLocalTrackCache() {
+    _cachedFavorites = null;
+    _cachedHistory = null;
+    if (_showSuggestions && _quickTracks.isNotEmpty) {
+      unawaited(_ensureLocalTrackCache().then((_) {
+        if (mounted) setState(() {});
+      }));
+    }
+  }
+
+  Future<void> _ensureLocalTrackCache() {
+    if (_cachedFavorites != null && _cachedHistory != null) {
+      return Future<void>.value();
+    }
+    return _localPoolFuture ??= () async {
+      try {
+        final results = await Future.wait<List<Track>>([
+          _cachedFavorites != null
+              ? Future<List<Track>>.value(_cachedFavorites!)
+              : favorites().catchError((_) => <Track>[]),
+          _cachedHistory != null
+              ? Future<List<Track>>.value(_cachedHistory!)
+              : listenHistory()
+                  .then((items) => [for (final (t, _) in items) t])
+                  .catchError((_) => <Track>[]),
+        ]);
+        _cachedFavorites = results[0];
+        _cachedHistory = results[1];
+        _likedTrackKeys = {
+          for (final t in results[0]) '${t.source}:${t.id}',
+        };
+      } finally {
+        _localPoolFuture = null;
+      }
+    }();
+  }
+
+  List<Track> _collectInMemoryLocalTracks({bool includeCurrentQuick = false}) {
+    final out = <Track>[];
+    final seen = <String>{};
+    void addAll(Iterable<Track>? items) {
+      if (items == null) return;
+      for (final t in items) {
+        if (seen.add('${t.source}:${t.id}')) {
+          out.add(t);
+        }
+      }
+    }
+
+    addAll(_cachedFavorites);
+    addAll(_cachedHistory);
+    for (final p in _playlists) {
+      addAll(p.tracks);
+    }
+    if (includeCurrentQuick && _quickTracks.isNotEmpty) {
+      addAll(_quickTracks);
+    }
+    return out;
+  }
+
+  static String _normalizeQuickText(String input) {
+    return input
+        .toLowerCase()
+        .replaceAll('ё', 'е')
+        .replaceAll(_quickNonWordRe, ' ')
+        .trim();
+  }
+
+  static List<String> _tokenizeQuickText(String normalized) {
+    if (normalized.isEmpty) return const <String>[];
+    return normalized.split(' ').where((t) => t.isNotEmpty).toList();
+  }
+
+  static int _scoreQuickTrack(String rawQuery, Track track) {
+    final nq = _normalizeQuickText(rawQuery);
+    if (nq.isEmpty) return 0;
+    final nt = _normalizeQuickText(track.title);
+    if (nt.isEmpty) return 0;
+    final na = _normalizeQuickText(track.artist);
+    final combined = na.isEmpty ? nt : '$na $nt';
+
+    if (nq.length < 3) {
+      if (nt == nq) return 100;
+      if (nt.startsWith(nq)) return 90;
+      final titleTokens = _tokenizeQuickText(nt);
+      if (titleTokens.any((tt) => tt.startsWith(nq))) return 76;
+      if (na.isNotEmpty) {
+        if (na.startsWith(nq)) return 72;
+        final artistTokens = _tokenizeQuickText(na);
+        if (artistTokens.any((at) => at.startsWith(nq))) return 64;
+      }
+      return 0;
+    }
+
+    if (nt == nq) return 100;
+    if (na.isNotEmpty && (combined == nq || '$nt $na' == nq)) return 95;
+    if (nt.startsWith(nq) || (na.isNotEmpty && combined.startsWith(nq))) {
+      return 80;
+    }
+
+    final qTokens = _tokenizeQuickText(nq).where((t) => t.length >= 2).toList();
+    if (qTokens.isNotEmpty) {
+      final combinedTokens = _tokenizeQuickText(combined);
+      final titleTokens = _tokenizeQuickText(nt);
+      final allMatch = qTokens.every(
+        (qt) => combinedTokens.any((ct) => ct.startsWith(qt)),
+      );
+      if (allMatch) {
+        final hasTitleToken = qTokens.any(
+          (qt) => titleTokens.any((tt) => tt.startsWith(qt)),
+        );
+        if (hasTitleToken) return 75;
+      }
+    }
+
+    if (nq.length >= 4 && nt.contains(nq)) return 65;
+    return 0;
+  }
+
+  static List<Track> _rankQuickTracks(
+    String rawQuery,
+    Iterable<Track> pool, {
+    int limit = 5,
+  }) {
+    final nq = _normalizeQuickText(rawQuery);
+    if (nq.isEmpty) return const <Track>[];
+
+    final scored = <({
+      Track track,
+      int score,
+      int titleStarts,
+      int hasArt,
+      int hasDur,
+    })>[];
+    final seenIds = <String>{};
+    final seenMeta = <String>{};
+
+    for (final track in pool) {
+      if (!seenIds.add('${track.source}:${track.id}')) continue;
+      final score = _scoreQuickTrack(rawQuery, track);
+      if (score < 60) continue;
+
+      final metaKey =
+          '${_normalizeQuickText(track.title)}|${_normalizeQuickText(track.artist)}';
+      if (!seenMeta.add(metaKey)) continue;
+
+      final titleStarts = _normalizeQuickText(track.title).startsWith(nq)
+          ? 1
+          : 0;
+      final hasArt =
+          (track.artwork != null && track.artwork!.isNotEmpty) ? 1 : 0;
+      final hasDur = track.durationSec > 0 ? 1 : 0;
+      scored.add((
+        track: track,
+        score: score,
+        titleStarts: titleStarts,
+        hasArt: hasArt,
+        hasDur: hasDur,
+      ));
+    }
+
+    scored.sort((a, b) {
+      final s = b.score.compareTo(a.score);
+      if (s != 0) return s;
+      final ts = b.titleStarts.compareTo(a.titleStarts);
+      if (ts != 0) return ts;
+      final art = b.hasArt.compareTo(a.hasArt);
+      if (art != 0) return art;
+      return b.hasDur.compareTo(a.hasDur);
+    });
+    return [for (final item in scored.take(limit)) item.track];
+  }
+
+  static Future<List<Track>> _safeSearchIn(String query, String source) async {
+    try {
+      return await searchIn(query: query, source: source)
+          .catchError((_) => <Track>[]);
+    } catch (_) {
+      return const <Track>[];
+    }
+  }
+
+  Future<void> _loadLocalTrackCacheAndMatch(String q, int gen) async {
+    await _ensureLocalTrackCache();
+    if (!mounted || gen != _suggestGen) return;
+    if (_searchCtrl.text.trim() != q) return;
+    final ranked = _rankQuickTracks(
+      q,
+      _collectInMemoryLocalTracks(includeCurrentQuick: true),
+      limit: 5,
+    );
+    if (ranked.isEmpty) return;
+    setState(() {
+      _quickTracks = ranked;
+      if (_searchFocus.hasFocus) _showSuggestions = true;
+    });
+  }
+
+  Future<void> _searchQuickTrackOnline(String q, int gen) async {
+    final onlineFuture = Future.wait<List<Track>>([
+      _safeSearchIn(q, 'soundcloud'),
+      _safeSearchIn(q, 'youtube'),
+    ]);
+    await _ensureLocalTrackCache();
+    final onlineLists = await onlineFuture;
+    if (!mounted || gen != _suggestGen) return;
+    if (_searchCtrl.text.trim() != q) return;
+
+    final candidates = <Track>[
+      ..._collectInMemoryLocalTracks(),
+      ...onlineLists[0],
+      ...onlineLists[1],
+    ];
+    final ranked = _rankQuickTracks(q, candidates, limit: 5);
+    final nextShow =
+        (_suggestions.isNotEmpty || ranked.isNotEmpty) && _searchFocus.hasFocus;
+    setState(() {
+      _quickTracks = ranked;
+      _showSuggestions = nextShow;
+    });
+  }
+
+  Future<void> _toggleQuickTrackLike(Track track) async {
+    tick();
+    final key = '${track.source}:${track.id}';
+    final wasLiked = _likedTrackKeys.contains(key);
+    setState(() {
+      final next = Set<String>.of(_likedTrackKeys);
+      if (wasLiked) {
+        next.remove(key);
+      } else {
+        next.add(key);
+      }
+      _likedTrackKeys = next;
+    });
+    try {
+      final liked = await toggleTrackFavoriteWithWave(track);
+      favoritesVersion.value++;
+      scheduleSync();
+      if (!mounted) return;
+      setState(() {
+        final next = Set<String>.of(_likedTrackKeys);
+        if (liked) {
+          next.add(key);
+        } else {
+          next.remove(key);
+        }
+        _likedTrackKeys = next;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        final next = Set<String>.of(_likedTrackKeys);
+        if (wasLiked) {
+          next.add(key);
+        } else {
+          next.remove(key);
+        }
+        _likedTrackKeys = next;
+      });
+    }
+  }
+
+  void _playQuickTrack(Track track) {
+    tick();
+    _hideSuggestions();
+    _searchFocus.unfocus();
+    final a = _safeAudio;
+    if (a == null) return;
+    final cur = a.current;
+    if (cur != null && cur.source == track.source && cur.id == track.id) {
+      if (a.player.playing) {
+        unawaited(a.pause().catchError((_) {}));
+      } else {
+        unawaited(a.play().catchError((_) {}));
+      }
+      return;
+    }
+    unawaited(a.playList([track], 0).catchError((_) {}));
+  }
+
+  void _selectTab(DesktopNavTab next) {
+    tick();
+    _hideSuggestions();
+    if (_nav.tab != next || _nav.activePlaylistId != null) {
+      _syncSearchText('');
+      _nav.setSearchQuery('');
+    }
+    _nav.selectTab(next);
+  }
+
+  void _openPlaylist(String id) {
+    tick();
+    _hideSuggestions();
+    if (_nav.activePlaylistId != id) {
+      _syncSearchText('');
+      _nav.setSearchQuery('');
+    }
+    _nav.openPlaylist(id);
+  }
+
+  void _syncSearchText(String text) {
+    _syncingSearchText = true;
+    _searchCtrl.value = TextEditingValue(
+      text: text,
+      selection: TextSelection.collapsed(offset: text.length),
+    );
+    _syncingSearchText = false;
+  }
+
+  void _hideSuggestions() {
+    _suggestDebounce?.cancel();
+    _quickTrackDebounce?.cancel();
+    _suggestGen++;
+    if (_showSuggestions || _suggestions.isNotEmpty || _quickTracks.isNotEmpty) {
+      setState(() {
+        _showSuggestions = false;
+        _suggestions = const [];
+        _quickTracks = const [];
+      });
+    }
+  }
+
+  void _onSearchChanged(String raw) {
+    if (_syncingSearchText) return;
+    if (_isLocalSearchContext) {
+      _hideSuggestions();
+      _nav.setSearchQuery(raw);
+      return;
+    }
+    _suggestDebounce?.cancel();
+    _quickTrackDebounce?.cancel();
+    final q = raw.trim();
+    if (q.isEmpty) {
+      _suggestGen++;
+      setState(() {
+        _showSuggestions = false;
+        _suggestions = const [];
+        _quickTracks = const [];
+      });
+      return;
+    }
+    final gen = ++_suggestGen;
+    final instantQuick = _rankQuickTracks(
+      q,
+      _collectInMemoryLocalTracks(includeCurrentQuick: true),
+      limit: 5,
+    );
+    setState(() {
+      _quickTracks = instantQuick;
+      if (_quickTracks.isNotEmpty && _searchFocus.hasFocus) {
+        _showSuggestions = true;
+      } else if (_suggestions.isEmpty && _quickTracks.isEmpty) {
+        _showSuggestions = false;
+      }
+    });
+
+    _suggestDebounce = Timer(const Duration(milliseconds: 180), () async {
+      List<String> hints = const [];
+      try {
+        hints = await suggest(prefix: q);
+      } catch (_) {}
+      if (!mounted || gen != _suggestGen) return;
+      if (_searchCtrl.text.trim() != q) return;
+      setState(() {
+        _suggestions = hints.take(4).toList();
+        _showSuggestions =
+            (_suggestions.isNotEmpty || _quickTracks.isNotEmpty) &&
+            _searchFocus.hasFocus;
+      });
+    });
+
+    if (_cachedFavorites == null || _cachedHistory == null) {
+      unawaited(_loadLocalTrackCacheAndMatch(q, gen));
+    }
+    _quickTrackDebounce = Timer(const Duration(milliseconds: 260), () {
+      unawaited(_searchQuickTrackOnline(q, gen));
+    });
+  }
+
+  void _submitGlobalSearch(String raw) {
+    final q = raw.trim();
+    _hideSuggestions();
+    if (_isLocalSearchContext) {
+      _nav.setSearchQuery(raw);
+      return;
+    }
+    _syncSearchText(q);
+    _searchFocus.unfocus();
+    _nav.setSearchQuery(q);
+    if (_nav.tab == DesktopNavTab.search) {
+      setState(() => _searchSubmitSeq++);
+    } else {
+      _searchSubmitSeq++;
+      if (q.isNotEmpty) {
+        _nav.selectTab(DesktopNavTab.search);
+      }
+    }
+  }
+
+  void _clearSearch() {
+    _hideSuggestions();
+    _syncSearchText('');
+    _nav.setSearchQuery('');
+    if (_nav.tab == DesktopNavTab.search) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _showCreatePlaylistDialog() async {
+    final ctrl = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (ctx) => Theme(
+        data: desktopSolidDialogTheme(ctx),
+        child: AlertDialog(
+          backgroundColor: DesktopTokens.dialogSurface(ctx),
+          surfaceTintColor: Colors.transparent,
+          shape: DesktopTokens.dialogShape(ctx),
+          title: Text(tr('Новый плейлист')),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            maxLength: 80,
+            decoration: InputDecoration(
+              hintText: tr('Название плейлиста'),
+              counterText: '',
+            ),
+            onSubmitted: (v) => Navigator.of(ctx).pop(v.trim()),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: Text(tr('Отмена')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+              child: Text(tr('Создать')),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
+    if (name == null || name.isEmpty || !mounted) return;
+    try {
+      final created = await createPlaylist(name: name);
+      playlistsVersion.value++;
+      scheduleSync();
+      if (mounted) _openPlaylist(created.id);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Не получилось создать плейлист'))),
+        );
+      }
+    }
+  }
+
+  Future<void> _playPlaylist(PlaylistInfo p) async {
+    tick();
+    final a = _safeAudio;
+    if (p.tracks.isEmpty || a == null) {
+      _openPlaylist(p.id);
+      return;
+    }
+    try {
+      await a.playList(p.tracks, 0);
+    } catch (_) {}
+  }
+
+  Future<void> _renamePlaylist(PlaylistInfo p) async {
+    tick();
+    final ctrl = TextEditingController(text: p.name);
+    final nextName = await showDialog<String>(
+      context: context,
+      builder: (ctx) => Theme(
+        data: desktopSolidDialogTheme(ctx),
+        child: AlertDialog(
+          backgroundColor: DesktopTokens.dialogSurface(ctx),
+          surfaceTintColor: Colors.transparent,
+          shape: DesktopTokens.dialogShape(ctx),
+          title: Text(tr('Переименовать')),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            maxLength: 120,
+            decoration: InputDecoration(
+              hintText: tr('Название плейлиста'),
+              counterText: '',
+            ),
+            onSubmitted: (v) => Navigator.of(ctx).pop(v),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: Text(tr('Отмена')),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(ctrl.text),
+              child: Text(tr('Сохранить')),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
+    if (nextName == null || !mounted) return;
+    final clean = nextName.replaceAll(RegExp(r'[\x1f\x1e\r\n]'), ' ').trim();
+    if (clean.isEmpty || clean == p.name) return;
+
+    try {
+      final raw = await syncExport(key: 'playlists');
+      final lines = <String>[];
+      var replaced = false;
+      for (final line in raw.split('\n')) {
+        if (line.isEmpty) continue;
+        final parts = line.split('\x1e');
+        if (parts.length >= 2 && parts[0] == p.id) {
+          parts[1] = clean;
+          lines.add(parts.join('\x1e'));
+          replaced = true;
+        } else {
+          lines.add(line);
+        }
+      }
+      if (!replaced) return;
+      await syncImport(key: 'playlists', value: lines.join('\n'));
+      playlistsVersion.value++;
+      profileVersion.value++;
+      scheduleSync();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Сохранено'))),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Не получилось'))),
+        );
+      }
+    }
+  }
+
+  Future<void> _deletePlaylist(PlaylistInfo p) async {
+    tick();
+    final ok = await showPolyConfirmDialog(
+      context,
+      title: tr('Удалить плейлист?'),
+      message: tr('Плейлист «{name}» будет удалён без возможности восстановления.')
+          .replaceAll('{name}', p.name),
+      yesLabel: tr('Удалить'),
+      isDanger: true,
+    );
+    if (!ok || !mounted) return;
+    try {
+      await deletePlaylist(id: p.id);
+      if (!_isWidgetTest) {
+        await TileOrder.instance.removeTile(p.id);
+      }
+      if (_nav.tab == DesktopNavTab.library && _nav.activePlaylistId == p.id) {
+        _nav.selectTab(DesktopNavTab.library);
+      }
+      playlistsVersion.value++;
+      profileVersion.value++;
+      scheduleSync();
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Не получилось'))),
+        );
+      }
+    }
+  }
+
+  bool _handleHardwareKey(KeyEvent event) {
+    if (!mounted ||
+        event is! KeyDownEvent ||
+        event.logicalKey != LogicalKeyboardKey.escape) {
+      return false;
+    }
+    final nav = Navigator.maybeOf(context);
+    if (nav != null && nav.canPop()) {
+      return false;
+    }
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      return false;
+    }
+    if (_showSuggestions) {
+      _hideSuggestions();
+      _searchFocus.unfocus();
+      return true;
+    }
+    if (_searchFocus.hasFocus) {
+      _searchFocus.unfocus();
+      _shellFocus.requestFocus();
+      return true;
+    }
+    if (_nav.fullscreenPlayer ||
+        _nav.tab == DesktopNavTab.player ||
+        _nav.tab == DesktopNavTab.userProfile ||
+        _nav.tab == DesktopNavTab.artist ||
+        _nav.tab == DesktopNavTab.sharedPlaylist ||
+        _nav.tab == DesktopNavTab.album ||
+        _nav.tab == DesktopNavTab.collection) {
+      tick();
+      _nav.goBack();
+      return true;
+    }
+    return false;
+  }
+
+  KeyEventResult _handleGlobalKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    WinPlatformService.instance.markUserActivity();
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.escape &&
+        event is KeyDownEvent &&
+        Navigator.of(context).canPop()) {
+      unawaited(Navigator.of(context).maybePop());
+      return KeyEventResult.handled;
+    }
+    if (ModalRoute.of(context)?.isCurrent != true) {
+      return KeyEventResult.ignored;
+    }
+
+    final primaryFocus = FocusManager.instance.primaryFocus;
+    final inEditable = primaryFocus?.context?.widget is EditableText ||
+        primaryFocus?.context?.findAncestorWidgetOfExactType<EditableText>() !=
+            null;
+
+    if (key == LogicalKeyboardKey.escape) {
+      if (event is KeyRepeatEvent) return KeyEventResult.ignored;
+      if (_showSuggestions) {
+        _hideSuggestions();
+        return KeyEventResult.handled;
+      }
+      if (_nav.fullscreenPlayer ||
+          _nav.tab == DesktopNavTab.player ||
+          _nav.tab == DesktopNavTab.userProfile ||
+          _nav.tab == DesktopNavTab.artist ||
+          _nav.tab == DesktopNavTab.sharedPlaylist ||
+          _nav.tab == DesktopNavTab.album ||
+          _nav.tab == DesktopNavTab.collection) {
+        _nav.goBack();
+        return KeyEventResult.handled;
+      }
+      if (_searchCtrl.text.isNotEmpty || _nav.searchQuery.isNotEmpty) {
+        _clearSearch();
+        return KeyEventResult.handled;
+      }
+      if (_searchFocus.hasFocus) {
+        _searchFocus.unfocus();
+        _shellFocus.requestFocus();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    final hw = HardwareKeyboard.instance;
+    final hasModifier =
+        hw.isControlPressed || hw.isMetaPressed || hw.isAltPressed;
+
+    if ((hw.isControlPressed || hw.isMetaPressed) &&
+        !hw.isAltPressed &&
+        key == LogicalKeyboardKey.keyK &&
+        event is KeyDownEvent) {
+      if (_nav.tab == DesktopNavTab.player) {
+        _selectTab(DesktopNavTab.search);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _searchFocus.requestFocus();
+        });
+      } else {
+        _searchFocus.requestFocus();
+      }
+      return KeyEventResult.handled;
+    }
+
+    if ((hw.isControlPressed || hw.isMetaPressed) &&
+        !hw.isAltPressed &&
+        key == LogicalKeyboardKey.keyB &&
+        event is KeyDownEvent) {
+      tick();
+      _nav.toggleNavHidden();
+      return KeyEventResult.handled;
+    }
+
+    if (inEditable || hasModifier) {
+      return KeyEventResult.ignored;
+    }
+
+    if (key == LogicalKeyboardKey.slash &&
+        !hw.isShiftPressed &&
+        event is KeyDownEvent) {
+      if (_nav.tab == DesktopNavTab.player) {
+        _selectTab(DesktopNavTab.search);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) _searchFocus.requestFocus();
+        });
+      } else {
+        _searchFocus.requestFocus();
+      }
+      return KeyEventResult.handled;
+    }
+
+    final a = _safeAudio;
+    if (a == null) return KeyEventResult.ignored;
+
+    if (key == LogicalKeyboardKey.space && event is KeyDownEvent) {
+      try {
+        if (a.player.playing) {
+          unawaited(a.pause().catchError((_) {}));
+        } else {
+          unawaited(a.play().catchError((_) {}));
+        }
+      } catch (_) {}
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowRight) {
+      try {
+        final pos = a.player.position;
+        final cur = a.current;
+        final dur = a.player.duration ??
+            (cur != null && cur.durationSec > 0
+                ? Duration(milliseconds: (cur.durationSec * 1000).round())
+                : null);
+        final delta = Duration(
+          seconds: key == LogicalKeyboardKey.arrowRight ? 5 : -5,
+        );
+        var next = pos + delta;
+        if (next < Duration.zero) next = Duration.zero;
+        if (dur != null && next > dur) next = dur;
+        if (key == LogicalKeyboardKey.arrowLeft) {
+          DesktopPlayerBarBus.notifyRewind();
+        }
+        unawaited(a.seek(next).catchError((_) {}));
+      } catch (_) {}
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowDown) {
+      try {
+        final curVol = a.masterVolume.value;
+        final delta = key == LogicalKeyboardKey.arrowUp ? 0.05 : -0.05;
+        final nextVol = (curVol + delta).clamp(0.0, 1.0);
+        unawaited(a.setMasterVolume(nextVol).catchError((_) {}));
+      } catch (_) {}
+      return KeyEventResult.handled;
+    }
+
+    if (key == LogicalKeyboardKey.keyM && event is KeyDownEvent) {
+      try {
+        unawaited(a.toggleMute().catchError((_) {}));
+      } catch (_) {}
+      return KeyEventResult.handled;
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  GlobalKey? get _activeNavKey {
+    if (_nav.tab == DesktopNavTab.account ||
+        _nav.tab == DesktopNavTab.notifications ||
+        _nav.tab == DesktopNavTab.together ||
+        _nav.tab == DesktopNavTab.favorites ||
+        _nav.tab == DesktopNavTab.player ||
+        _nav.tab == DesktopNavTab.userProfile ||
+        _nav.tab == DesktopNavTab.artist ||
+        _nav.tab == DesktopNavTab.sharedPlaylist ||
+        _nav.tab == DesktopNavTab.album ||
+        _nav.tab == DesktopNavTab.collection) {
+      return null;
+    }
+    if (_nav.tab == DesktopNavTab.library && _nav.activePlaylistId != null) {
+      return _playlistKeys[_nav.activePlaylistId!] ??
+          _navKeys[DesktopNavTab.library];
+    }
+    return _navKeys[_nav.tab];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final outerMq = MediaQuery.of(context);
+    final showWinChrome = !kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux);
+    return DesktopNavScope(
+      nav: _nav,
+      child: ValueListenableBuilder<String>(
+        valueListenable: appLang,
+        builder: (context, _, _) => ValueListenableBuilder<AppGradient>(
+          valueListenable: appGradient,
+          builder: (context, grad, _) => ValueListenableBuilder<double>(
+            valueListenable: desktopUiZoom,
+            builder: (context, zoom, _) {
+              final glass = DesktopTokens.isGlass(grad);
+              final uiScale = DesktopTokens.computeUiScale(outerMq.size, zoom);
+              final hasSize =
+                  outerMq.size.width > 0 && outerMq.size.height > 0;
+              final applyScale = hasSize && (uiScale - 1.0).abs() > 0.001;
+              final logicalSize = applyScale
+                  ? Size(
+                      outerMq.size.width / uiScale,
+                      outerMq.size.height / uiScale,
+                    )
+                  : outerMq.size;
+              final compactNav = logicalSize.width < 1040;
+              final topSafePad =
+                  showWinChrome ? (34.0 / uiScale) : DesktopTokens.shellPadding;
+
+              Widget shell = ScrollConfiguration(
+                behavior: ScrollConfiguration.of(context).copyWith(
+                  scrollbars: false,
+                ),
+                child: Focus(
+                  focusNode: _shellFocus,
+                  autofocus: true,
+                  onKeyEvent: _handleGlobalKey,
+                  child: Scaffold(
+                    backgroundColor: DesktopTokens.shellBackground(
+                      context,
+                      glass: glass,
+                    ),
+                    body: DesktopShellBackdrop(
+                      artworkUrl: _lastAmbientArt,
+                      child: Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Padding(
+                            padding: EdgeInsets.fromLTRB(
+                              DesktopTokens.shellPadding,
+                              topSafePad,
+                              DesktopTokens.shellPadding,
+                              DesktopTokens.shellPadding,
+                            ),
+                            child: Column(
+                              children: [
+                            const MaintenanceBanner(desktop: true),
+                            Expanded(
+                              child: Stack(
+                                key: _panesStackKey,
+                                children: [
+                                  Row(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                  _NavSelector<(bool, double)>(
+                                    nav: _nav,
+                                    selector: (n) {
+                                      final showSide = n.rightSideEnabled &&
+                                          n.sideMode != DesktopSideMode.none &&
+                                          (n.tab != DesktopNavTab.player ||
+                                              n.playerSideOpen);
+                                      final layout = _computePaneLayout(
+                                        logicalWidth: logicalSize.width,
+                                        compactNav: compactNav,
+                                        navOpen: !n.navHidden,
+                                        sideOpen: showSide,
+                                        desiredNavWidth: n.navWidth,
+                                        desiredSideWidth: n.sideWidth,
+                                      );
+                                      return (n.navHidden, layout.navWidth);
+                                    },
+                                    child: RepaintBoundary(
+                                      child: _buildSidebar(
+                                        context,
+                                        glass: glass,
+                                        compact: compactNav,
+                                      ),
+                                    ),
+                                    builder: (context, state, sidebarChild) {
+                                      final (navHidden, effectiveNavW) = state;
+                                      return DesktopCollapsibleSidePane(
+                                        open: !navHidden,
+                                        width: effectiveNavW +
+                                            DesktopTokens.shellGap,
+                                        fromLeft: true,
+                                        dragging: _draggingNav,
+                                        child: Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          children: [
+                                            Expanded(child: sidebarChild!),
+                                            if (compactNav)
+                                              const SizedBox(
+                                                width: DesktopTokens.shellGap,
+                                              )
+                                            else
+                                              _DesktopColumnResizer(
+                                                key: const ValueKey(
+                                                  'desktop_nav_resizer',
+                                                ),
+                                                width: DesktopTokens.shellGap,
+                                                onDragStart: () {
+                                                  _dragNavWidth = effectiveNavW;
+                                                  if (mounted && !_draggingNav) {
+                                                    setState(
+                                                      () => _draggingNav = true,
+                                                    );
+                                                  }
+                                                },
+                                                onDragDelta: (dx) {
+                                                  final showSide = _nav
+                                                          .rightSideEnabled &&
+                                                      _nav.sideMode !=
+                                                          DesktopSideMode.none &&
+                                                      (_nav.tab !=
+                                                              DesktopNavTab
+                                                                  .player ||
+                                                          _nav.playerSideOpen);
+                                                  final liveLayout =
+                                                      _computePaneLayout(
+                                                    logicalWidth:
+                                                        logicalSize.width,
+                                                    compactNav: compactNav,
+                                                    navOpen: !_nav.navHidden,
+                                                    sideOpen: showSide,
+                                                    desiredNavWidth:
+                                                        _nav.navWidth,
+                                                    desiredSideWidth:
+                                                        _nav.sideWidth,
+                                                  );
+                                                  _dragNavWidth =
+                                                      (_dragNavWidth + dx)
+                                                          .clamp(
+                                                            DesktopTokens
+                                                                .navMinWidth,
+                                                            liveLayout
+                                                                .maxNavWidth,
+                                                          )
+                                                          .toDouble();
+                                                  _nav.setNavWidth(
+                                                    _dragNavWidth,
+                                                  );
+                                                },
+                                                onDragEnd: () {
+                                                  if (mounted && _draggingNav) {
+                                                    setState(
+                                                      () =>
+                                                          _draggingNav = false,
+                                                    );
+                                                  }
+                                                  _nav.setNavWidth(
+                                                    _dragNavWidth,
+                                                    persist: true,
+                                                  );
+                                                },
+                                                onDoubleTap: () {
+                                                  tick();
+                                                  _nav.resetNavWidth();
+                                                },
+                                              ),
+                                          ],
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                  Expanded(
+                                    child: RepaintBoundary(
+                                      child: _buildMainPane(
+                                        context,
+                                        glass: glass,
+                                      ),
+                                    ),
+                                  ),
+                                  _NavSelector<(bool, double)>(
+                                    nav: _nav,
+                                    selector: (n) {
+                                      final showSide = n.rightSideEnabled &&
+                                          n.sideMode != DesktopSideMode.none &&
+                                          (n.tab != DesktopNavTab.player ||
+                                              n.playerSideOpen);
+                                      final layout = _computePaneLayout(
+                                        logicalWidth: logicalSize.width,
+                                        compactNav: compactNav,
+                                        navOpen: !n.navHidden,
+                                        sideOpen: showSide,
+                                        desiredNavWidth: n.navWidth,
+                                        desiredSideWidth: n.sideWidth,
+                                      );
+                                      return (showSide, layout.sideWidth);
+                                    },
+                                    child: RepaintBoundary(
+                                      child: DecoratedBox(
+                                        decoration:
+                                            DesktopTokens.panelDecoration(
+                                          context,
+                                          color: DesktopTokens.sideSurface(
+                                            context,
+                                            glass: glass,
+                                          ),
+                                          glass: glass,
+                                        ),
+                                        child: ClipRect(
+                                          child: Material(
+                                            type: MaterialType.transparency,
+                                            child: DesktopSidePanel(
+                                              nav: _nav,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    builder: (context, state, sideChild) {
+                                      final (showSide, effectiveSideW) = state;
+                                      return DesktopCollapsibleSidePane(
+                                        open: showSide,
+                                        width: effectiveSideW +
+                                            DesktopTokens.shellGap,
+                                        fromLeft: false,
+                                        dragging: _draggingSide,
+                                        child: Row(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          children: [
+                                            _DesktopColumnResizer(
+                                              key: const ValueKey(
+                                                'desktop_side_resizer',
+                                              ),
+                                              width: DesktopTokens.shellGap,
+                                              onDragStart: () {
+                                                _dragSideWidth = effectiveSideW;
+                                                if (mounted && !_draggingSide) {
+                                                  setState(
+                                                    () => _draggingSide = true,
+                                                  );
+                                                }
+                                              },
+                                              onDragDelta: (dx) {
+                                                final liveLayout =
+                                                    _computePaneLayout(
+                                                  logicalWidth:
+                                                      logicalSize.width,
+                                                  compactNav: compactNav,
+                                                  navOpen: !_nav.navHidden,
+                                                  sideOpen: true,
+                                                  desiredNavWidth:
+                                                      _nav.navWidth,
+                                                  desiredSideWidth:
+                                                      _nav.sideWidth,
+                                                );
+                                                _dragSideWidth =
+                                                    (_dragSideWidth - dx)
+                                                        .clamp(
+                                                          DesktopTokens
+                                                              .sideMinWidth,
+                                                          liveLayout
+                                                              .maxSideWidth,
+                                                        )
+                                                        .toDouble();
+                                                _nav.setSideWidth(
+                                                  _dragSideWidth,
+                                                );
+                                              },
+                                              onDragEnd: () {
+                                                if (mounted && _draggingSide) {
+                                                  setState(
+                                                    () => _draggingSide = false,
+                                                  );
+                                                }
+                                                _nav.setSideWidth(
+                                                  _dragSideWidth,
+                                                  persist: true,
+                                                );
+                                              },
+                                              onDoubleTap: () {
+                                                tick();
+                                                _nav.resetSideWidth();
+                                              },
+                                            ),
+                                            Expanded(child: sideChild!),
+                                          ],
+                                        ),
+                                      );
+                                    },
+                                  ),
+                                ],
+                              ),
+                                  Positioned.fill(
+                                    child: IgnorePointer(
+                                      child: _NavSelector<bool>(
+                                        nav: _nav,
+                                        selector: (n) =>
+                                            n.tab == DesktopNavTab.home,
+                                        builder: (context, isHome, _) =>
+                                            DesktopCrossPaneSilkWaveOverlay(
+                                          isHomeTab: isHome,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            _NavSelector<bool>(
+                              nav: _nav,
+                              selector: (n) =>
+                                  n.tab != DesktopNavTab.player &&
+                                  !n.fullscreenPlayer,
+                              builder: (context, showBar, _) => showBar
+                                  ? const SizedBox(
+                                      height: DesktopTokens.barHeight +
+                                          DesktopTokens.shellGap,
+                                    )
+                                  : const SizedBox.shrink(),
+                            ),
+                          ],
+                        ),
+                      ),
+                          Positioned(
+                            left: DesktopTokens.shellPadding,
+                            right: DesktopTokens.shellPadding,
+                            bottom: math.max(
+                              0.0,
+                              DesktopTokens.shellPadding -
+                                  DesktopPlayerBar.defaultBottomHeadroom,
+                            ),
+                            child: _NavSelector<bool>(
+                              nav: _nav,
+                              selector: (n) =>
+                                  n.tab != DesktopNavTab.player &&
+                                  !n.fullscreenPlayer,
+                              child: RepaintBoundary(
+                                child: DesktopPlayerBar(
+                                  nav: _nav,
+                                  topHeadroom:
+                                      DesktopPlayerBar.defaultTopHeadroom,
+                                  bottomHeadroom:
+                                      DesktopPlayerBar.defaultBottomHeadroom,
+                                  onOpenTogether: () => unawaited(
+                                    showDesktopTogetherDialog(
+                                      context,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              builder: (context, showBar, barChild) => showBar
+                                  ? barChild!
+                                  : const SizedBox.shrink(),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+
+              if (applyScale) {
+                shell = SizedBox.expand(
+                  child: FittedBox(
+                    fit: BoxFit.fill,
+                    alignment: Alignment.topLeft,
+                    child: SizedBox(
+                      width: logicalSize.width,
+                      height: logicalSize.height,
+                      child: MediaQuery(
+                        data: outerMq.copyWith(
+                          size: logicalSize,
+                          devicePixelRatio: outerMq.devicePixelRatio * uiScale,
+                          padding: outerMq.padding / uiScale,
+                          viewPadding: outerMq.viewPadding / uiScale,
+                          viewInsets: outerMq.viewInsets / uiScale,
+                        ),
+                        child: shell,
+                      ),
+                    ),
+                  ),
+                );
+              }
+
+              final winSvc = WinPlatformService.instance;
+              return ListenableBuilder(
+                listenable: Listenable.merge([
+                  winSvc.hiddenToTray,
+                  winSvc.windowMinimized,
+                  winSvc.windowFocused,
+                  winSvc.userIdle,
+                  animPausePolicy,
+                ]),
+                builder: (context, _) {
+                  final windowVisible = winSvc.isWindowVisible;
+                  final allowAmbient = winSvc.shouldRunAmbientMotion;
+                  final enableTickers =
+                      animPausePolicy.value == AnimPausePolicy.never
+                          ? true
+                          : windowVisible;
+                  AmbientPulse.instance.setPaused(!allowAmbient);
+                  return Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: (_) {
+                      if (winSvc.hiddenToTray.value) {
+                        winSvc.hiddenToTray.value = false;
+                      }
+                      if (winSvc.windowMinimized.value) {
+                        winSvc.windowMinimized.value = false;
+                      }
+                      if (!winSvc.windowFocused.value) {
+                        winSvc.windowFocused.value = true;
+                      }
+                      winSvc.markUserActivity();
+                    },
+                    onPointerMove: (_) => winSvc.markUserActivity(),
+                    onPointerHover: (_) => winSvc.markUserActivity(),
+                    onPointerSignal: (_) => winSvc.markUserActivity(),
+                    child: TickerMode(
+                      enabled: enableTickers,
+                      child: DesktopSmoothScrollWrapper(
+                        child: showWinChrome
+                            ? Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  shell,
+                                  Positioned(
+                                    top: 0,
+                                    left: 0,
+                                    right: 138,
+                                    height: 32,
+                                    child: GestureDetector(
+                                      behavior: HitTestBehavior.translucent,
+                                      onPanStart: (_) =>
+                                          unawaited(winSvc.startWindowDrag()),
+                                      onDoubleTap: () => unawaited(
+                                        winSvc.toggleMaximizeWindow(),
+                                      ),
+                                    ),
+                                  ),
+                                  const _DesktopWindowResizeZones(),
+                                  const Positioned(
+                                    top: 0,
+                                    right: 0,
+                                    height: 32,
+                                    child: _DesktopWindowControls(),
+                                  ),
+                                ],
+                              )
+                            : shell,
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSidebar(
+    BuildContext context, {
+    required bool glass,
+    required bool compact,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+
+    Widget navRow({
+      GlobalKey? itemKey,
+      required IconData icon,
+      required IconData activeIcon,
+      required String label,
+      required bool active,
+      required VoidCallback onTap,
+      Widget? trailing,
+    }) {
+      final fg = active ? cs.onPrimary : cs.onSurfaceVariant;
+      final pill = KeyedSubtree(
+        key: itemKey,
+        child: DesktopTapScale(
+          pressedScale: 0.97,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(999),
+            splashFactory: NoSplash.splashFactory,
+            highlightColor: Colors.transparent,
+            hoverColor: active
+                ? Colors.transparent
+                : cs.onSurface.withValues(alpha: 0.08),
+            onTap: onTap,
+            child: SizedBox(
+              height: DesktopTokens.navItemHeight,
+              child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: compact ? 0 : 14),
+                child: compact
+                    ? Center(
+                        child: DesktopLiveIcon(
+                          icon: icon,
+                          activeIcon: activeIcon,
+                          active: active,
+                          size: 22,
+                          color: fg,
+                          activeColor: cs.onPrimary,
+                        ),
+                      )
+                    : Row(
+                        children: [
+                          DesktopLiveIcon(
+                            icon: icon,
+                            activeIcon: activeIcon,
+                            active: active,
+                            size: 21,
+                            color: fg,
+                            activeColor: cs.onPrimary,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontFamily: 'Onest',
+                                fontFamilyFallback: polyFontFallback,
+                                fontSize: 14,
+                                fontWeight:
+                                    active ? FontWeight.w700 : FontWeight.w600,
+                                color: fg,
+                              ),
+                            ),
+                          ),
+                          ?trailing,
+                        ],
+                      ),
+              ),
+            ),
+          ),
+        ),
+      );
+      if (!compact) return pill;
+      return Tooltip(message: label, child: pill);
+    }
+
+    Widget sectionDivider() => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Divider(
+            height: 1,
+            thickness: 1,
+            indent: compact ? 8 : 12,
+            endIndent: compact ? 8 : 12,
+            color: cs.outlineVariant.withValues(alpha: 0.25),
+          ),
+        );
+
+    Widget sectionHeader(String title) => Padding(
+          padding: const EdgeInsets.fromLTRB(14, 0, 8, 6),
+          child: Text(
+            title.toUpperCase(),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.0,
+              color: cs.outline,
+            ),
+          ),
+        );
+
+    return DecoratedBox(
+      decoration: DesktopTokens.panelDecoration(
+        context,
+        color: DesktopTokens.navSurface(context, glass: glass),
+        glass: glass,
+      ),
+      child: ClipRect(
+        child: Material(
+          type: MaterialType.transparency,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              compact ? 10 : 12,
+              14,
+              compact ? 10 : 12,
+              12,
+            ),
+            child: _NavSelector<(DesktopNavTab, String?)>(
+              nav: _nav,
+              selector: (n) => (n.tab, n.activePlaylistId),
+              builder: (context, _, _) {
+                final activeKey = _activeNavKey;
+                final logoMark = Container(
+                  width: 30,
+                  height: 30,
+                  clipBehavior: Clip.antiAlias,
+                  decoration: BoxDecoration(
+                    color: cs.primary,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  alignment: Alignment.center,
+                  child: PolyStarburstMark(
+                    size: 28,
+                    color: cs.onPrimary,
+                  ),
+                );
+                final hideNavButton = Tooltip(
+                  message: tr('Скрыть боковую панель'),
+                  child: Material(
+                    color: Colors.transparent,
+                    borderRadius: BorderRadius.circular(10),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      hoverColor: cs.onSurface.withValues(alpha: 0.08),
+                      onTap: () {
+                        tick();
+                        _nav.setNavHidden(true);
+                      },
+                      child: SizedBox.square(
+                        dimension: 32,
+                        child: Center(
+                          child: SidebarToggleIcon(
+                            isLeft: true,
+                            isOpen: true,
+                            color: cs.onSurfaceVariant,
+                            size: 18,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        compact ? 0 : 10,
+                        0,
+                        compact ? 0 : 8,
+                        compact ? 8 : 12,
+                      ),
+                      child: compact
+                          ? Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SizedBox(
+                                  height: 36,
+                                  child: Center(child: logoMark),
+                                ),
+                                const SizedBox(height: 4),
+                                hideNavButton,
+                              ],
+                            )
+                          : SizedBox(
+                              height: 36,
+                              child: Row(
+                                children: [
+                                  logoMark,
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Text(
+                                      'Poly Music',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -0.36,
+                                        color: cs.onSurface,
+                                      ),
+                                    ),
+                                  ),
+                                  hideNavButton,
+                                ],
+                              ),
+                            ),
+                    ),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        child: DesktopNavGlider(
+                          activeKey: activeKey,
+                          color: cs.primary,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              navRow(
+                                itemKey: _navKeys[DesktopNavTab.home],
+                                icon: Icons.home_outlined,
+                                activeIcon: Icons.home_rounded,
+                                label: tr('Главная'),
+                                active: _nav.tab == DesktopNavTab.home,
+                                onTap: () => _selectTab(DesktopNavTab.home),
+                              ),
+                              navRow(
+                                itemKey: _navKeys[DesktopNavTab.search],
+                                icon: Icons.search_rounded,
+                                activeIcon: Icons.search_rounded,
+                                label: tr('Поиск'),
+                                active: _nav.tab == DesktopNavTab.search,
+                                onTap: () => _selectTab(DesktopNavTab.search),
+                              ),
+                              navRow(
+                                itemKey: _navKeys[DesktopNavTab.library],
+                                icon: Icons.library_music_outlined,
+                                activeIcon: Icons.library_music_rounded,
+                                label: tr('Медиатека'),
+                                active: _nav.tab == DesktopNavTab.library &&
+                                    _nav.activePlaylistId == null,
+                                onTap: () => _selectTab(DesktopNavTab.library),
+                              ),
+                              navRow(
+                                itemKey: _navKeys[DesktopNavTab.profile],
+                                icon: Icons.person_outline_rounded,
+                                activeIcon: Icons.person_rounded,
+                                label: tr('Профиль'),
+                                active: _nav.tab == DesktopNavTab.profile,
+                                onTap: () => _selectTab(DesktopNavTab.profile),
+                              ),
+                              navRow(
+                                itemKey: _navKeys[DesktopNavTab.settings],
+                                icon: Icons.settings_outlined,
+                                activeIcon: Icons.settings_rounded,
+                                label: tr('Настройки'),
+                                active: _nav.tab == DesktopNavTab.settings,
+                                onTap: () => _selectTab(DesktopNavTab.settings),
+                              ),
+                              sectionDivider(),
+                              if (!compact) sectionHeader(tr('Ещё')),
+                              navRow(
+                                itemKey: _navKeys[DesktopNavTab.week],
+                                icon: Icons.insights_outlined,
+                                activeIcon: Icons.insights_rounded,
+                                label: tr('Моя неделя'),
+                                active: _nav.tab == DesktopNavTab.week,
+                                onTap: () => _selectTab(DesktopNavTab.week),
+                              ),
+                              navRow(
+                                itemKey: _navKeys[DesktopNavTab.history],
+                                icon: Icons.history_rounded,
+                                activeIcon: Icons.history_rounded,
+                                label: tr('История'),
+                                active: _nav.tab == DesktopNavTab.history,
+                                onTap: () => _selectTab(DesktopNavTab.history),
+                              ),
+                              ValueListenableBuilder<Map<String, dynamic>?>(
+                                valueListenable: Together.instance.room,
+                                builder: (context, room, _) =>
+                                    ValueListenableBuilder<int>(
+                                  valueListenable: Together.instance.unreadChat,
+                                  builder: (context, unread, _) {
+                                    Widget? badge;
+                                    if (unread > 0 && !compact) {
+                                      badge = Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 1,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: cs.error,
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                        ),
+                                        child: Text(
+                                          unread > 99 ? '99+' : '$unread',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            fontWeight: FontWeight.w700,
+                                            color: cs.onError,
+                                          ),
+                                        ),
+                                      );
+                                    } else if (room != null && !compact) {
+                                      badge = Container(
+                                        width: 8,
+                                        height: 8,
+                                        decoration: BoxDecoration(
+                                          color: cs.primary,
+                                          shape: BoxShape.circle,
+                                        ),
+                                      );
+                                    }
+                                    return navRow(
+                                      itemKey: _navKeys[DesktopNavTab.together],
+                                      icon: Icons.groups_outlined,
+                                      activeIcon: Icons.groups_rounded,
+                                      label: tr('Слушать вместе'),
+                                      active:
+                                          _nav.tab == DesktopNavTab.together,
+                                      onTap: () {
+                                        tick();
+                                        unawaited(
+                                          showDesktopTogetherDialog(context),
+                                        );
+                                      },
+                                      trailing: badge,
+                                    );
+                                  },
+                                ),
+                              ),
+                              navRow(
+                                icon: Icons.rate_review_outlined,
+                                activeIcon: Icons.rate_review_rounded,
+                                label: tr('Обратная связь'),
+                                active: false,
+                                onTap: () {
+                                  tick();
+                                  unawaited(showDesktopFeedbackDialog(context));
+                                },
+                              ),
+                              sectionDivider(),
+                              if (!compact) sectionHeader(tr('Плейлисты')),
+                              for (final p in _playlists)
+                                _buildPlaylistNavItem(
+                                  context,
+                                  playlist: p,
+                                  compact: compact,
+                                ),
+                              navRow(
+                                icon: Icons.add_rounded,
+                                activeIcon: Icons.add_rounded,
+                                label: tr('Новый плейлист'),
+                                active: false,
+                                onTap: _showCreatePlaylistDialog,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    _buildMeCard(context, glass: glass, compact: compact),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPlaylistNavItem(
+    BuildContext context, {
+    required PlaylistInfo playlist,
+    required bool compact,
+  }) {
+    final active = _nav.tab == DesktopNavTab.library &&
+        _nav.activePlaylistId == playlist.id;
+    final key = _playlistKeys.putIfAbsent(playlist.id, GlobalKey.new);
+    return _PlaylistNavRow(
+      itemKey: key,
+      playlist: playlist,
+      compact: compact,
+      active: active,
+      onTap: () => _openPlaylist(playlist.id),
+      onPlay: () => unawaited(_playPlaylist(playlist)),
+      onRename: () => unawaited(_renamePlaylist(playlist)),
+      onShare: () => unawaited(sharePlaylist(context, playlist)),
+      onDelete: () => unawaited(_deletePlaylist(playlist)),
+    );
+  }
+
+  Widget _buildMeCard(
+    BuildContext context, {
+    required bool glass,
+    required bool compact,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final active = _nav.tab == DesktopNavTab.account;
+    return ValueListenableBuilder<Account?>(
+      valueListenable: Api.instance.account,
+      builder: (context, acc, _) {
+        final bg = active
+            ? cs.primaryContainer
+            : DesktopTokens.cardSurface(context, glass: glass);
+        final fg = active ? cs.onPrimaryContainer : cs.onSurface;
+        final subColor = active
+            ? cs.onPrimaryContainer.withValues(alpha: 0.80)
+            : cs.onSurfaceVariant;
+        final sub = (acc?.username != null && acc!.username!.isNotEmpty)
+            ? '@${acc.username}'
+            : tr('Аккаунт');
+
+        final card = Material(
+          color: bg,
+          borderRadius: BorderRadius.circular(20),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(20),
+            onTap: () => _selectTab(DesktopNavTab.account),
+            child: Padding(
+              padding: EdgeInsets.all(compact ? 8 : 10),
+              child: compact
+                  ? Center(child: AccountAvatar(account: acc, radius: 18))
+                  : Row(
+                      children: [
+                        AccountAvatar(account: acc, radius: 18),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              AccountName(
+                                account: acc,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5,
+                                  color: fg,
+                                ),
+                              ),
+                              const SizedBox(height: 1),
+                              Row(
+                                children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: const BoxDecoration(
+                                      color: DesktopTokens.ok,
+                                      shape: BoxShape.circle,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      sub,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: subColor,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          size: 18,
+                          color: subColor,
+                        ),
+                      ],
+                    ),
+            ),
+          ),
+        );
+        return compact
+            ? Tooltip(message: acc?.title ?? tr('Аккаунт'), child: card)
+            : card;
+      },
+    );
+  }
+
+  Widget _buildMainPane(BuildContext context, {required bool glass}) {
+    final cs = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: DesktopTokens.panelDecoration(
+        context,
+        color: DesktopTokens.mainSurface(context, glass: glass),
+        glass: glass,
+      ),
+      child: ClipRect(
+        child: Stack(
+          children: [
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  RepaintBoundary(
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: ListenableBuilder(
+                        listenable: _nav,
+                        builder: (context, _) =>
+                            _buildTopBar(context, glass: glass),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: _NavSelector<
+                        (
+                          DesktopNavTab,
+                          String,
+                          String,
+                          String,
+                          String,
+                          String,
+                          String,
+                          Object?,
+                        )>(
+                      nav: _nav,
+                      selector: (n) => (
+                        n.tab,
+                        n.activePlaylistId ?? '',
+                        n.activeUserHandle ?? '',
+                        n.activeArtistName ?? '',
+                        n.activeArtistSource ?? '',
+                        n.activeSharedCode ?? '',
+                        n.activeAlbumSeed == null
+                            ? (n.activeCatalogAlbum?.id ?? '')
+                            : '${n.activeCatalogAlbum?.id ?? ''}|${n.activeAlbumSeed!.source}:${n.activeAlbumSeed!.id}',
+                        n.activeCollection,
+                      ),
+                      builder: (context, routeKey, _) => DesktopViewTransition(
+                        viewKey: routeKey,
+                        orderIndex: _routeOrderIndex(),
+                        child: _buildCenterView(context),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              if (_showSuggestions &&
+                  (_suggestions.isNotEmpty || _quickTracks.isNotEmpty))
+                Positioned(
+                  top: DesktopTokens.topBarHeight + 2,
+                  left: _nav.navHidden ? 72 : 22,
+                  right: _nav.rightSideEnabled ? 118 : 72,
+                  child: TapRegion(
+                    groupId: _searchTapGroup,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 260,
+                        maxHeight: 460,
+                      ),
+                      child: ValueListenableBuilder<Color?>(
+                        valueListenable: DesktopTokens.activeBackdropColor,
+                        builder: (context, _, _) => Material(
+                          color: DesktopTokens.menuSurface(context),
+                          surfaceTintColor: Colors.transparent,
+                          elevation: 12,
+                          shadowColor: Colors.black.withValues(alpha: 0.60),
+                          shape: DesktopTokens.menuShape(context, radius: 20),
+                          clipBehavior: Clip.antiAlias,
+                          child: SingleChildScrollView(
+                            padding: const EdgeInsets.all(6),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                for (final s in _suggestions)
+                                  InkWell(
+                                    borderRadius: BorderRadius.circular(12),
+                                    onTap: () => _submitGlobalSearch(s),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 7,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Container(
+                                            width: 34,
+                                            height: 34,
+                                            decoration: BoxDecoration(
+                                              color: cs.onSurface
+                                                  .withValues(alpha: 0.08),
+                                              shape: BoxShape.circle,
+                                            ),
+                                            alignment: Alignment.center,
+                                            child: Icon(
+                                              Icons.search_rounded,
+                                              size: 17,
+                                              color: cs.onSurfaceVariant,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 12),
+                                          Expanded(
+                                            child: _buildHighlightedSuggestion(
+                                              context,
+                                              s,
+                                              _searchCtrl.text.trim(),
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                if (_quickTracks.isNotEmpty) ...[
+                                  if (_suggestions.isNotEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 4,
+                                      ),
+                                      child: Divider(
+                                        height: 1,
+                                        thickness: 1,
+                                        color: cs.outlineVariant.withValues(
+                                          alpha: 0.20,
+                                        ),
+                                      ),
+                                    ),
+                                  for (final track in _quickTracks)
+                                    _buildQuickTrackRow(context, track),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+      ),
+    );
+  }
+
+  Widget _buildHighlightedSuggestion(
+    BuildContext context,
+    String text,
+    String query,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final q = query.trim();
+    final normalText = text.toLowerCase().replaceAll('ё', 'е');
+    final normalQ = q.toLowerCase().replaceAll('ё', 'е');
+    if (normalQ.isNotEmpty && normalText.startsWith(normalQ) && q.length <= text.length) {
+      return Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(
+              text: text.substring(0, q.length),
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+                color: cs.onSurface,
+              ),
+            ),
+            TextSpan(
+              text: text.substring(q.length),
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w400,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      );
+    }
+    return Text(
+      text,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 13.5,
+        fontWeight: FontWeight.w500,
+        color: cs.onSurface,
+      ),
+    );
+  }
+
+  bool _canLoadQuickArtUrl(String? url) {
+    if (url == null || url.isEmpty || _isWidgetTest) return false;
+    return url.startsWith('https://') ||
+        url.startsWith('http://') ||
+        url.startsWith('file://') ||
+        url.startsWith('/avatars/');
+  }
+
+  static String _fmtQuickDuration(double sec) {
+    if (!sec.isFinite || sec <= 0) return '';
+    final total = sec.round();
+    if (total <= 0) return '';
+    return '${total ~/ 60}:${(total % 60).toString().padLeft(2, '0')}';
+  }
+
+  Widget _buildQuickTrackRow(BuildContext context, Track track) {
+    final cs = Theme.of(context).colorScheme;
+    final a = _safeAudio;
+    final cur = a?.current;
+    final isCurrent =
+        cur != null && cur.source == track.source && cur.id == track.id;
+    final isPlaying = isCurrent && (a?.player.playing ?? false);
+    final durText = _fmtQuickDuration(track.durationSec);
+    final liked = _likedTrackKeys.contains('${track.source}:${track.id}');
+    final hasArtist = track.artist.trim().isNotEmpty;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => _playQuickTrack(track),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+        child: Row(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: SizedBox.square(
+                dimension: 42,
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    if (_canLoadQuickArtUrl(track.artwork))
+                      artImage(track.artwork!, size: 42)
+                    else
+                      ColoredBox(
+                        color: cs.surfaceContainerHigh,
+                        child: Center(
+                          child: Icon(
+                            Icons.music_note_rounded,
+                            size: 20,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    if (isCurrent)
+                      ColoredBox(
+                        color: Colors.black.withValues(alpha: 0.42),
+                        child: Center(
+                          child: Icon(
+                            isPlaying
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded,
+                            size: 20,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    track.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: isCurrent ? cs.primary : cs.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Row(
+                    children: [
+                      Text(
+                        hasArtist ? '${tr('Трек')} • ' : tr('Трек'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      if (hasArtist)
+                        Flexible(
+                          child: Text(
+                            track.artist,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            if (durText.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              Text(
+                durText,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.80),
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+            const SizedBox(width: 4),
+            IconButton(
+              tooltip: liked ? tr('Убрать из любимого') : tr('В любимые'),
+              visualDensity: VisualDensity.compact,
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+              onPressed: () => _toggleQuickTrackLike(track),
+              icon: Icon(
+                liked
+                    ? Icons.check_circle_rounded
+                    : Icons.add_circle_outline_rounded,
+                size: 21,
+                color: liked ? const Color(0xFF1ED760) : cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _searchPlaceholder() {
+    if (_nav.tab == DesktopNavTab.library && _nav.activePlaylistId != null) {
+      return tr('Поиск в плейлисте…');
+    }
+    if (_nav.tab == DesktopNavTab.favorites) {
+      return tr('Поиск в избранном…');
+    }
+    if (_nav.tab == DesktopNavTab.history) {
+      return tr('Поиск в истории…');
+    }
+    if (_nav.tab == DesktopNavTab.library) {
+      return tr('Поиск в медиатеке…');
+    }
+    return tr('Трек, артист или ссылка');
+  }
+
+  String? _searchContextBadge() {
+    if (_nav.tab == DesktopNavTab.library && _nav.activePlaylistId != null) {
+      return tr('Плейлист');
+    }
+    if (_nav.tab == DesktopNavTab.favorites) {
+      return tr('Любимое');
+    }
+    if (_nav.tab == DesktopNavTab.history) {
+      return tr('История');
+    }
+    if (_nav.tab == DesktopNavTab.library) {
+      return tr('Медиатека');
+    }
+    return null;
+  }
+
+  Widget _buildTopBar(BuildContext context, {required bool glass}) {
+    final cs = Theme.of(context).colorScheme;
+    final ctxBadge = _searchContextBadge();
+    final hasText = _searchCtrl.text.isNotEmpty;
+    final notifsActive = _nav.tab == DesktopNavTab.notifications;
+    final inPlayer = _nav.tab == DesktopNavTab.player;
+    final sideOpen =
+        _nav.sideMode != DesktopSideMode.none && (!inPlayer || _nav.playerSideOpen);
+
+    return SizedBox(
+      height: DesktopTokens.topBarHeight,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(22, 12, 22, 8),
+        child: Row(
+          children: [
+            if (_nav.navHidden) ...[
+              _TopBarIconButton(
+                tooltip: tr('Показать боковую панель'),
+                iconBuilder: (fg) => SidebarToggleIcon(
+                  isLeft: true,
+                  isOpen: false,
+                  color: fg,
+                  size: 18,
+                ),
+                active: false,
+                onPressed: () {
+                  tick();
+                  _nav.setNavHidden(false);
+                },
+              ),
+              const SizedBox(width: 10),
+            ],
+            Expanded(
+              child: AnimatedSwitcher(
+                duration: isAnimationsOff
+                    ? Duration.zero
+                    : const Duration(milliseconds: 160),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                layoutBuilder: (cur, prev) => Stack(
+                  alignment: AlignmentDirectional.centerStart,
+                  children: [...prev, ?cur],
+                ),
+                child: inPlayer
+                    ? const SizedBox.shrink(key: ValueKey('top_search_hidden'))
+                    : TapRegion(
+                        key: const ValueKey('top_search_visible'),
+                        groupId: _searchTapGroup,
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          width: double.infinity,
+                          height: DesktopTokens.searchBarHeight,
+                          decoration: BoxDecoration(
+                            color: DesktopTokens.searchSurface(
+                              context,
+                              glass: glass,
+                              ambient: true,
+                            ),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(
+                              color: _searchFocus.hasFocus
+                                  ? cs.primary.withValues(alpha: 0.78)
+                                  : (glass
+                                      ? Colors.white.withValues(alpha: 0.10)
+                                      : cs.outlineVariant
+                                          .withValues(alpha: 0.18)),
+                              width: _searchFocus.hasFocus ? 1.5 : 1.0,
+                            ),
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.search_rounded,
+                                size: 20,
+                                color: _searchFocus.hasFocus
+                                    ? cs.primary
+                                    : cs.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: TextField(
+                                  controller: _searchCtrl,
+                                  focusNode: _searchFocus,
+                                  groupId: _searchTapGroup,
+                                  textInputAction: TextInputAction.search,
+                                  onChanged: _onSearchChanged,
+                                  onSubmitted: _submitGlobalSearch,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    color: cs.onSurface,
+                                  ),
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    border: InputBorder.none,
+                                    contentPadding: EdgeInsets.zero,
+                                    hintText: _searchPlaceholder(),
+                                    hintStyle: TextStyle(
+                                      fontSize: 14,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (hasText)
+                                IconButton(
+                                  tooltip: tr('Очистить'),
+                                  visualDensity: VisualDensity.compact,
+                                  padding: EdgeInsets.zero,
+                                  constraints: const BoxConstraints.tightFor(
+                                    width: 28,
+                                    height: 28,
+                                  ),
+                                  icon: const Icon(
+                                    Icons.close_rounded,
+                                    size: 18,
+                                  ),
+                                  onPressed: _clearSearch,
+                                ),
+                              if (ctxBadge != null) ...[
+                                const SizedBox(width: 8),
+                                Container(
+                                  height: 24,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: cs.primaryContainer
+                                        .withValues(alpha: 0.65),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Text(
+                                    ctxBadge,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                      color: cs.onPrimaryContainer,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            if (inPlayer) ...[
+              _TopBarIconButton(
+                tooltip: tr('Свернуть'),
+                icon: Icons.close_fullscreen_rounded,
+                active: false,
+                onPressed: () {
+                  tick();
+                  _nav.setFullscreenPlayer(false);
+                },
+              ),
+              const SizedBox(width: 8),
+            ],
+            ValueListenableBuilder<int>(
+              valueListenable: unreadNotifications,
+              builder: (context, n, _) => _TopBarIconButton(
+                tooltip: tr('Уведомления'),
+                icon: (n > 0 || notifsActive)
+                    ? Icons.notifications_rounded
+                    : Icons.notifications_none_rounded,
+                active: notifsActive,
+                badgeCount: n,
+                onPressed: () => _selectTab(DesktopNavTab.notifications),
+              ),
+            ),
+            if (_nav.rightSideEnabled) ...[
+              const SizedBox(width: 8),
+              _TopBarIconButton(
+                tooltip: tr('Очередь и текст'),
+                iconBuilder: (fg) => SidebarToggleIcon(
+                  isLeft: false,
+                  isOpen: sideOpen,
+                  color: fg,
+                  size: 18,
+                ),
+                active: sideOpen,
+                onPressed: () {
+                  tick();
+                  if (inPlayer) {
+                    _nav.togglePlayerSide();
+                  } else {
+                    _nav.toggleSide(
+                      sideOpen ? _nav.sideMode : _nav.lastOpenSideMode,
+                    );
+                  }
+                },
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  int _routeOrderIndex() {
+    switch (_nav.tab) {
+      case DesktopNavTab.home:
+        return 0;
+      case DesktopNavTab.search:
+        return 1;
+      case DesktopNavTab.library:
+        final pid = _nav.activePlaylistId;
+        if (pid != null && pid.isNotEmpty) {
+          final idx = _playlists.indexWhere((p) => p.id == pid);
+          return 10 + (idx >= 0 ? idx : 0);
+        }
+        return 2;
+      case DesktopNavTab.favorites:
+        return 3;
+      case DesktopNavTab.week:
+        return 4;
+      case DesktopNavTab.history:
+        return 5;
+      case DesktopNavTab.notifications:
+        return 50;
+      case DesktopNavTab.together:
+        return 51;
+      case DesktopNavTab.userProfile:
+      case DesktopNavTab.artist:
+      case DesktopNavTab.sharedPlaylist:
+      case DesktopNavTab.album:
+        return 60;
+      case DesktopNavTab.collection:
+        return 61;
+      case DesktopNavTab.profile:
+        return 70;
+      case DesktopNavTab.account:
+        return 71;
+      case DesktopNavTab.settings:
+        return 72;
+      case DesktopNavTab.player:
+        return 80;
+    }
+  }
+
+  Widget _buildCenterView(BuildContext context) {
+    return switch (_nav.tab) {
+      DesktopNavTab.home => DesktopHomeView(nav: _nav),
+      DesktopNavTab.search => DesktopSearchView(
+          nav: _nav,
+          submitSeq: _searchSubmitSeq,
+          onClearSearch: _clearSearch,
+        ),
+      DesktopNavTab.library => DesktopLibraryView(
+          nav: _nav,
+          favoritesOnly: false,
+          playlistId: _nav.activePlaylistId,
+        ),
+      DesktopNavTab.favorites => DesktopLibraryView(
+          nav: _nav,
+          favoritesOnly: true,
+          playlistId: null,
+        ),
+      DesktopNavTab.week => DesktopWeekView(nav: _nav),
+      DesktopNavTab.history => DesktopHistoryView(nav: _nav),
+      DesktopNavTab.notifications => const DesktopNotificationsView(),
+      DesktopNavTab.together => const _DesktopTogetherView(),
+      DesktopNavTab.profile => DesktopProfileView(nav: _nav),
+      DesktopNavTab.userProfile => DesktopProfileView(
+          nav: _nav,
+          handle: _nav.activeUserHandle,
+        ),
+      DesktopNavTab.account => DesktopAccountView(nav: _nav),
+      DesktopNavTab.settings => DesktopSettingsView(nav: _nav),
+      DesktopNavTab.player => DesktopPlayerView(nav: _nav),
+      DesktopNavTab.artist => DesktopArtistView(
+          nav: _nav,
+          artistName: _nav.activeArtistName ?? '',
+          source: _nav.activeArtistSource,
+        ),
+      DesktopNavTab.sharedPlaylist => DesktopSharedPlaylistView(
+          nav: _nav,
+          code: _nav.activeSharedCode ?? '',
+        ),
+      DesktopNavTab.album => (_nav.activeAlbumSeed != null ||
+              _nav.activeCatalogAlbum != null)
+          ? DesktopAlbumView(
+              nav: _nav,
+              seedTrack: _nav.activeAlbumSeed ??
+                  _nav.activeCatalogAlbum!.toSyntheticSeedTrack(),
+              catalogAlbum: _nav.activeCatalogAlbum,
+            )
+          : DesktopHomeView(nav: _nav),
+      DesktopNavTab.collection => _nav.activeCollection is WaveCollection
+          ? DesktopWaveCollectionView(
+              nav: _nav,
+              collection: _nav.activeCollection! as WaveCollection,
+            )
+          : DesktopHomeView(nav: _nav),
+    };
+  }
+}
+
+class _TopBarIconButton extends StatefulWidget {
+  const _TopBarIconButton({
+    required this.tooltip,
+    this.icon,
+    this.iconBuilder,
+    required this.active,
+    required this.onPressed,
+    this.badgeCount = 0,
+  }) : assert(icon != null || iconBuilder != null);
+
+  final String tooltip;
+  final IconData? icon;
+  final Widget Function(Color fg)? iconBuilder;
+  final bool active;
+  final VoidCallback onPressed;
+  final int badgeCount;
+
+  @override
+  State<_TopBarIconButton> createState() => _TopBarIconButtonState();
+}
+
+class _TopBarIconButtonState extends State<_TopBarIconButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final bg = _hovered
+        ? cs.onSurface.withValues(alpha: 0.09)
+        : Colors.transparent;
+    final fg = widget.active
+        ? cs.primary
+        : (_hovered ? cs.onSurface : cs.onSurfaceVariant);
+
+    return Tooltip(
+      message: widget.tooltip,
+      child: DesktopTapScale(
+        pressedScale: 0.92,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: SizedBox.square(
+            dimension: 40,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Positioned.fill(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: bg,
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Material(
+                      type: MaterialType.transparency,
+                      borderRadius: BorderRadius.circular(11),
+                      clipBehavior: Clip.antiAlias,
+                      child: InkWell(
+                        onTap: widget.onPressed,
+                        borderRadius: BorderRadius.circular(11),
+                        hoverColor: Colors.transparent,
+                        splashColor: cs.primary.withValues(alpha: 0.14),
+                        child: Center(
+                          child: widget.iconBuilder != null
+                              ? widget.iconBuilder!(fg)
+                              : Icon(
+                                  widget.icon,
+                                  size: 21,
+                                  color: fg,
+                                ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                if (widget.badgeCount > 0)
+                  Positioned(
+                    top: 3,
+                    right: 3,
+                    child: IgnorePointer(
+                      child: Badge(
+                        backgroundColor: cs.error,
+                        textColor: cs.onError,
+                        label: Text(
+                          widget.badgeCount > 99 ? '99+' : '${widget.badgeCount}',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            height: 1.0,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PlaylistNavRow extends StatefulWidget {
+  const _PlaylistNavRow({
+    required this.itemKey,
+    required this.playlist,
+    required this.compact,
+    required this.active,
+    required this.onTap,
+    required this.onPlay,
+    required this.onRename,
+    required this.onShare,
+    required this.onDelete,
+  });
+
+  final GlobalKey itemKey;
+  final PlaylistInfo playlist;
+  final bool compact;
+  final bool active;
+  final VoidCallback onTap;
+  final VoidCallback onPlay;
+  final VoidCallback onRename;
+  final VoidCallback onShare;
+  final VoidCallback onDelete;
+
+  @override
+  State<_PlaylistNavRow> createState() => _PlaylistNavRowState();
+}
+
+class _PlaylistNavRowState extends State<_PlaylistNavRow> {
+  bool _hovered = false;
+  bool _menuOpen = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final p = widget.playlist;
+    final active = widget.active;
+    final fg = active ? cs.onPrimary : cs.onSurfaceVariant;
+    final art = TileOrder.instance.playlistCover(p.id) ??
+        (p.tracks.isNotEmpty ? p.tracks.first.artwork : null);
+
+    final leading = ClipRRect(
+      borderRadius: BorderRadius.circular(6),
+      child: SizedBox.square(
+        dimension: 24,
+        child: art != null && art.isNotEmpty
+            ? artImage(art, size: 24)
+            : DecoratedBox(
+                decoration: BoxDecoration(
+                  color: active
+                      ? cs.onPrimary.withValues(alpha: 0.18)
+                      : cs.surfaceContainerHighest,
+                ),
+                child: Icon(
+                  Icons.queue_music_rounded,
+                  size: 15,
+                  color: fg,
+                ),
+              ),
+      ),
+    );
+
+    final tile = MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: InkWell(
+        key: widget.itemKey,
+        borderRadius: BorderRadius.circular(999),
+        splashFactory: NoSplash.splashFactory,
+        highlightColor: Colors.transparent,
+        hoverColor: active
+            ? Colors.transparent
+            : cs.onSurface.withValues(alpha: 0.08),
+        onTap: widget.onTap,
+        child: SizedBox(
+          height: 40,
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: widget.compact ? 0 : 12,
+            ),
+            child: widget.compact
+                ? Center(child: leading)
+                : Row(
+                    children: [
+                      leading,
+                      const SizedBox(width: 11),
+                      Expanded(
+                        child: Text(
+                          p.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight:
+                                active ? FontWeight.w700 : FontWeight.w600,
+                            color: fg,
+                          ),
+                        ),
+                      ),
+                      if (_hovered || _menuOpen)
+                        PopupMenuButton<String>(
+                          tooltip: tr('Ещё'),
+                          padding: EdgeInsets.zero,
+                          iconSize: 17,
+                          shape: DesktopTokens.menuShape(context, radius: 16),
+                          color: DesktopTokens.menuSurface(context),
+                          surfaceTintColor: Colors.transparent,
+                          elevation: 12,
+                          shadowColor: Colors.black.withValues(alpha: 0.60),
+                          icon: Icon(
+                            Icons.more_horiz_rounded,
+                            size: 17,
+                            color: fg,
+                          ),
+                          onOpened: () {
+                            if (mounted) setState(() => _menuOpen = true);
+                          },
+                          onCanceled: () {
+                            if (mounted) setState(() => _menuOpen = false);
+                          },
+                          onSelected: (act) {
+                            if (mounted) setState(() => _menuOpen = false);
+                            switch (act) {
+                              case 'play':
+                                widget.onPlay();
+                              case 'rename':
+                                widget.onRename();
+                              case 'share':
+                                widget.onShare();
+                              case 'delete':
+                                widget.onDelete();
+                            }
+                          },
+                          itemBuilder: (ctx) => [
+                            PopupMenuItem<String>(
+                              value: 'play',
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.play_arrow_rounded, size: 18),
+                                  const SizedBox(width: 10),
+                                  Text(tr('Слушать')),
+                                ],
+                              ),
+                            ),
+                            PopupMenuItem<String>(
+                              value: 'rename',
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.edit_outlined, size: 18),
+                                  const SizedBox(width: 10),
+                                  Text(tr('Переименовать')),
+                                ],
+                              ),
+                            ),
+                            PopupMenuItem<String>(
+                              value: 'share',
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.share_rounded, size: 18),
+                                  const SizedBox(width: 10),
+                                  Text(tr('Поделиться')),
+                                ],
+                              ),
+                            ),
+                            const PopupMenuDivider(),
+                            PopupMenuItem<String>(
+                              value: 'delete',
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.delete_outline_rounded,
+                                    size: 18,
+                                    color: cs.error,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Text(
+                                    tr('Удалить'),
+                                    style: TextStyle(color: cs.error),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+          ),
+        ),
+      ),
+    );
+    return widget.compact ? Tooltip(message: p.name, child: tile) : tile;
+  }
+}
+
+/// Inline desktop «Слушать вместе» lobby, chat, queue & friend invite view.
+class _DesktopTogetherView extends StatefulWidget {
+  const _DesktopTogetherView({this.inDialog = false});
+
+  final bool inDialog;
+
+  @override
+  State<_DesktopTogetherView> createState() => _DesktopTogetherViewState();
+}
+
+class _DesktopTogetherViewState extends State<_DesktopTogetherView> {
+  int _tab = 0;
+  bool _busy = false;
+  final Set<String> _invited = <String>{};
+  late final Future<List<ProfileUser>> _friends = _safeFriends();
+  final TextEditingController _chatCtrl = TextEditingController();
+  final ScrollController _chatScroll = ScrollController();
+  final TextEditingController _searchCtrl = TextEditingController();
+  Timer? _searchDebounce;
+  bool _searching = false;
+  List<Track>? _searchResults;
+  late final Future<List<Track>> _likesFuture = _safeFavorites();
+  final Set<String> _addedKeys = <String>{};
+  bool _sendingChat = false;
+  int _lastMsgId = 0;
+
+  static Future<List<ProfileUser>> _safeFriends() async {
+    try {
+      return (await loadFriends()).friends;
+    } catch (_) {
+      return const <ProfileUser>[];
+    }
+  }
+
+  static Future<List<Track>> _safeFavorites() async {
+    try {
+      return await favorites();
+    } catch (_) {
+      return const <Track>[];
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    Together.instance.setChatVisible(false);
+  }
+
+  @override
+  void dispose() {
+    Together.instance.setChatVisible(false);
+    _searchDebounce?.cancel();
+    _chatCtrl.dispose();
+    _chatScroll.dispose();
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<void> Function() fn) async {
+    setState(() => _busy = true);
+    try {
+      await fn();
+    } on ApiException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.message)));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Не получилось — проверь интернет'))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _selectTab(int idx) {
+    tick();
+    setState(() => _tab = idx);
+    Together.instance.setChatVisible(idx == 1);
+  }
+
+  Future<void> _confirmLeave(Together tg) async {
+    final closing = tg.isHost;
+    if (!await showPolyConfirmDialog(
+      context,
+      title: closing ? tr('Закрыть комнату?') : tr('Выйти из комнаты?'),
+      message: closing
+          ? tr('Комната завершится для всех участников.')
+          : tr('Ты отключишься от совместного прослушивания.'),
+    )) {
+      return;
+    }
+    if (!mounted || _busy) return;
+    await _run(tg.leave);
+  }
+
+  Future<void> _submitChat() async {
+    final text = _chatCtrl.text.trim();
+    if (text.isEmpty || _sendingChat) return;
+    setState(() => _sendingChat = true);
+    try {
+      await Together.instance.sendChat(text);
+      _chatCtrl.clear();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_chatScroll.hasClients) {
+          _chatScroll.animateTo(
+            _chatScroll.position.maxScrollExtent,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      });
+    } on ApiException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.message)));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Не получилось отправить сообщение'))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _sendingChat = false);
+    }
+  }
+
+  void _onSearchChanged(String raw) {
+    _searchDebounce?.cancel();
+    final q = raw.trim();
+    if (q.isEmpty) {
+      setState(() {
+        _searching = false;
+        _searchResults = null;
+      });
+      return;
+    }
+    setState(() => _searching = true);
+    _searchDebounce = Timer(const Duration(milliseconds: 300), () async {
+      try {
+        final found = await searchIn(query: q, source: 'all');
+        if (!mounted || _searchCtrl.text.trim() != q) return;
+        setState(() {
+          _searching = false;
+          _searchResults = found;
+        });
+      } catch (_) {
+        if (!mounted || _searchCtrl.text.trim() != q) return;
+        setState(() {
+          _searching = false;
+          _searchResults = const [];
+        });
+      }
+    });
+  }
+
+  Future<void> _addTrackToRoom(Track t, String position) async {
+    tick();
+    final markKey = '${t.source}:${t.id}:$position';
+    try {
+      await Together.instance.addTracks([t], position: position);
+      if (!mounted) return;
+      setState(() => _addedKeys.add(markKey));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(milliseconds: 1400),
+          content: Text(
+            position == 'after_next'
+                ? tr('Добавлено после следующего трека')
+                : tr('Добавлено в конец очереди'),
+          ),
+        ),
+      );
+    } on ApiException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(e.message)));
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Не получилось — проверь интернет'))),
+        );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tg = Together.instance;
+
+    return ValueListenableBuilder<String>(
+      valueListenable: appLang,
+      builder: (context, _, _) => ValueListenableBuilder<Map<String, dynamic>?>(
+        valueListenable: tg.room,
+        builder: (context, room, _) {
+          final cs = Theme.of(context).colorScheme;
+          final t = Theme.of(context);
+          final isEn = appLang.value == 'en';
+
+          if (room == null) {
+            Widget featurePill(IconData icon, String label) => Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 11,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: cs.outlineVariant.withValues(alpha: 0.28),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(icon, size: 15, color: cs.primary),
+                      const SizedBox(width: 6),
+                      Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+
+            final lobbyHero = Container(
+              padding: EdgeInsets.all(widget.inDialog ? 20 : 26),
+              decoration: BoxDecoration(
+                color: cs.surfaceContainer,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                  color: cs.outlineVariant.withValues(alpha: 0.28),
+                ),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Container(
+                        width: 52,
+                        height: 52,
+                        decoration: BoxDecoration(
+                          color: cs.primaryContainer,
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Icon(
+                          Icons.groups_rounded,
+                          size: 28,
+                          color: cs.onPrimaryContainer,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 5,
+                        ),
+                        decoration: ShapeDecoration(
+                          color: cs.secondaryContainer,
+                          shape: const StadiumBorder(),
+                        ),
+                        child: Text(
+                          isEn ? 'LIVE PARTY' : 'СОВМЕСТНЫЙ ЭФИР',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            letterSpacing: 0.7,
+                            color: cs.onSecondaryContainer,
+                          ),
+                        ),
+                      ),
+                      if (widget.inDialog) ...[
+                        const Spacer(),
+                        IconButton(
+                          tooltip: tr('Закрыть'),
+                          onPressed: () => Navigator.of(context).pop(),
+                          style: IconButton.styleFrom(
+                            backgroundColor: cs.surfaceContainerHighest,
+                          ),
+                          icon: Icon(
+                            Icons.close_rounded,
+                            size: 19,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  Text(
+                    tr('Слушать вместе'),
+                    style: t.textTheme.headlineSmall?.copyWith(
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    tr('Создай комнату и позови друзей: у всех будет играть одно и то же в одну секунду, с общим чатом и очередью.'),
+                    style: TextStyle(
+                      color: cs.onSurfaceVariant,
+                      height: 1.38,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      featurePill(
+                        Icons.bolt_rounded,
+                        isEn ? 'Sub-second sync' : 'Синхронно до секунды',
+                      ),
+                      featurePill(
+                        Icons.queue_music_rounded,
+                        isEn ? 'Shared queue' : 'Общая очередь',
+                      ),
+                      featurePill(
+                        Icons.forum_outlined,
+                        isEn ? 'Live room chat' : 'Живой чат',
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(48),
+                      shape: const StadiumBorder(),
+                    ),
+                    onPressed: _busy ? null : () => _run(tg.create),
+                    icon: _busy
+                        ? SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: cs.onPrimary,
+                            ),
+                          )
+                        : const Icon(Icons.groups_rounded),
+                    label: Text(
+                      tr('Создать комнату'),
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+            );
+            if (widget.inDialog) {
+              return SingleChildScrollView(
+                padding: const EdgeInsets.all(14),
+                child: lobbyHero,
+              );
+            }
+            return Center(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(20),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 540),
+                  child: DesktopCascadeItem(
+                    index: 0,
+                    child: lobbyHero,
+                  ),
+                ),
+              ),
+            );
+          }
+
+          final memberCount =
+              (room['members'] as List? ?? const []).whereType<Map>().length;
+
+          return Padding(
+            padding: widget.inDialog
+                ? const EdgeInsets.fromLTRB(24, 20, 24, 18)
+                : const EdgeInsets.fromLTRB(22, 8, 22, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        tr('Слушать вместе'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: (widget.inDialog
+                                ? t.textTheme.titleLarge
+                                : t.textTheme.headlineMedium)
+                            ?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 4,
+                      ),
+                      decoration: ShapeDecoration(
+                        color: cs.primary.withValues(alpha: 0.14),
+                        shape: const StadiumBorder(),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 7,
+                            height: 7,
+                            decoration: BoxDecoration(
+                              color: cs.primary,
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            '$memberCount',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: cs.primary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Spacer(),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: cs.onSurface,
+                        side: BorderSide(
+                          color: cs.primary.withValues(alpha: 0.28),
+                        ),
+                      ),
+                      onPressed: _busy ? null : () => _confirmLeave(tg),
+                      icon: Icon(
+                        Icons.logout_rounded,
+                        size: 18,
+                        color: cs.primary,
+                      ),
+                      label: Text(
+                        tg.isHost
+                            ? tr('Закрыть комнату')
+                            : tr('Выйти из комнаты'),
+                      ),
+                    ),
+                    if (widget.inDialog) ...[
+                      const SizedBox(width: 8),
+                      IconButton(
+                        tooltip: tr('Закрыть'),
+                        onPressed: () => Navigator.of(context).pop(),
+                        style: IconButton.styleFrom(
+                          backgroundColor: cs.surfaceContainerHigh,
+                        ),
+                        icon: Icon(
+                          Icons.close_rounded,
+                          size: 19,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 440),
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: tg.unreadChat,
+                      builder: (_, unread, _) => PillSwitch(
+                        dense: true,
+                        items: [
+                          (Icons.queue_music_rounded, tr('Очередь')),
+                          (
+                            Icons.chat_bubble_outline_rounded,
+                            unread > 0 ? '${tr('Чат')} ($unread)' : tr('Чат'),
+                          ),
+                          (Icons.add_rounded, tr('+ Трек')),
+                        ],
+                        selected: _tab,
+                        onChanged: _selectTab,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: switch (_tab) {
+                    1 => _buildChat(context, room),
+                    2 => _buildAddTrack(context),
+                    _ => _buildQueueAndMembers(context, room),
+                  },
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildQueueAndMembers(
+    BuildContext context,
+    Map<String, dynamic> room,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final t = Theme.of(context);
+    final tg = Together.instance;
+    final members = [
+      for (final m in (room['members'] as List? ?? const []))
+        if (m is Map) m,
+    ];
+    final rawQueue = [
+      for (final q in (room['queue'] as List? ?? const []))
+        if (q is Map) q,
+    ];
+    final curIdx = rawQueue.isEmpty
+        ? 0
+        : ((room['index'] as num?)?.toInt() ?? 0).clamp(0, rawQueue.length - 1);
+
+    return ListView(
+      children: [
+        Text(
+          tr('Сейчас в комнате'),
+          style: t.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 10),
+        Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          children: [
+            for (final m in members)
+              Chip(
+                backgroundColor: cs.surfaceContainerHigh,
+                side: BorderSide(color: cs.primary.withValues(alpha: 0.20)),
+                avatar: CircleAvatar(
+                  backgroundColor: cs.primaryContainer,
+                  child: Text(
+                    ((m['name'] as String?) ?? '?')
+                        .characters
+                        .first
+                        .toUpperCase(),
+                    style: TextStyle(
+                      color: cs.onPrimaryContainer,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                label: Text(
+                  m['name'] as String? ?? '',
+                  style: TextStyle(color: cs.onSurface),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Text(
+          tr('Позвать друзей'),
+          style: t.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 6),
+        FutureBuilder<List<ProfileUser>>(
+          future: _friends,
+          builder: (context, snap) {
+            final inRoomIds = {
+              for (final m in members)
+                if (m['id'] != null) m['id'],
+            };
+            final list = [
+              for (final u in snap.data ?? const <ProfileUser>[])
+                if (u.handle.isNotEmpty && !inRoomIds.contains(u.id)) u,
+            ];
+            if (snap.connectionState != ConnectionState.done) {
+              return const Padding(
+                padding: EdgeInsets.all(12),
+                child: CircularProgressIndicator(),
+              );
+            }
+            if (list.isEmpty) {
+              return Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: Text(
+                  tr('Некого звать — добавь друзей в профиле'),
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+              );
+            }
+            return Column(
+              children: [
+                for (final u in list.take(8))
+                  Container(
+                    margin: const EdgeInsets.only(bottom: 6),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainer,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(
+                        color: cs.outlineVariant.withValues(alpha: 0.28),
+                      ),
+                    ),
+                    child: ListTile(
+                      tileColor: Colors.transparent,
+                      dense: true,
+                      leading: CircleAvatar(
+                        radius: 17,
+                        backgroundColor: cs.primaryContainer,
+                        child: Text(
+                          (u.name.isEmpty ? '?' : u.name.characters.first)
+                              .toUpperCase(),
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: cs.onPrimaryContainer,
+                          ),
+                        ),
+                      ),
+                      title: Text(u.name),
+                      trailing: _invited.contains(u.handle)
+                          ? Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 5,
+                              ),
+                              decoration: ShapeDecoration(
+                                color: cs.primary.withValues(alpha: 0.14),
+                                shape: const StadiumBorder(),
+                              ),
+                              child: Text(
+                                tr('Позван'),
+                                style: TextStyle(
+                                  color: cs.primary,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            )
+                          : FilledButton.tonal(
+                              onPressed: _busy
+                                  ? null
+                                  : () => _run(() async {
+                                        await tg.invite(u.handle);
+                                        _invited.add(u.handle);
+                                      }),
+                              child: Text(tr('Позвать')),
+                            ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                tr('Очередь комнаты'),
+                style: t.textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w800),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () => _selectTab(2),
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: Text(tr('Добавить трек')),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        if (rawQueue.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainer,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: cs.outlineVariant.withValues(alpha: 0.28),
+              ),
+            ),
+            child: Column(
+              children: [
+                Icon(
+                  Icons.queue_music_rounded,
+                  size: 32,
+                  color: cs.primary,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  tr('Очередь пока пуста — добавь первый трек для всех'),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.tonalIcon(
+                  onPressed: () => _selectTab(2),
+                  icon: const Icon(Icons.search_rounded, size: 18),
+                  label: Text(tr('Найти трек')),
+                ),
+              ],
+            ),
+          )
+        else
+          for (var qi = curIdx; qi < math.min(rawQueue.length, curIdx + 40); qi++)
+            Builder(builder: (_) {
+              final item = rawQueue[qi];
+              final isCurrent = qi == curIdx;
+              final art = item['artwork'] as String?;
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Material(
+                  color: isCurrent
+                      ? cs.secondaryContainer
+                      : cs.surfaceContainer,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    side: isCurrent
+                        ? BorderSide(color: cs.primary.withValues(alpha: 0.30))
+                        : BorderSide.none,
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: ListTile(
+                    tileColor: Colors.transparent,
+                    onTap: () {
+                      tick();
+                      tg.local('jump', index: qi);
+                    },
+                    leading: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: SizedBox.square(
+                        dimension: 42,
+                        child: art == null || art.isEmpty
+                            ? ColoredBox(
+                                color: cs.surfaceContainerHigh,
+                                child: const Icon(Icons.music_note_rounded),
+                              )
+                            : artImage(art),
+                      ),
+                    ),
+                    title: Text(
+                      item['title'] as String? ?? '',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight:
+                            isCurrent ? FontWeight.w700 : FontWeight.w500,
+                        color: isCurrent
+                            ? cs.onSecondaryContainer
+                            : cs.onSurface,
+                      ),
+                    ),
+                    subtitle: Text(
+                      item['artist'] as String? ?? '',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: isCurrent
+                            ? cs.onSecondaryContainer.withValues(alpha: 0.80)
+                            : cs.onSurfaceVariant,
+                      ),
+                    ),
+                    trailing: isCurrent
+                        ? Icon(Icons.graphic_eq_rounded, color: cs.primary)
+                        : null,
+                  ),
+                ),
+              );
+            }),
+      ],
+    );
+  }
+
+  Widget _buildChat(BuildContext context, Map<String, dynamic> room) {
+    final cs = Theme.of(context).colorScheme;
+    final msgs = Together.instance.messagesOf(room);
+    final myId = Api.instance.account.value?.id ?? 0;
+    if (msgs.isNotEmpty && msgs.last.id != _lastMsgId) {
+      _lastMsgId = msgs.last.id;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_chatScroll.hasClients) {
+          _chatScroll.jumpTo(_chatScroll.position.maxScrollExtent);
+        }
+      });
+    }
+    return Column(
+      children: [
+        Expanded(
+          child: msgs.isEmpty
+              ? Center(
+                  child: Text(
+                    tr('Напиши в чат — сообщение увидят все в комнате'),
+                    style: TextStyle(color: cs.onSurfaceVariant),
+                  ),
+                )
+              : ListView.builder(
+                  controller: _chatScroll,
+                  itemCount: msgs.length,
+                  itemBuilder: (_, i) {
+                    final m = msgs[i];
+                    final mine = myId > 0 && m.userId == myId;
+                    return Align(
+                      alignment:
+                          mine ? Alignment.centerRight : Alignment.centerLeft,
+                      child: Container(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: mine
+                              ? cs.primaryContainer
+                              : cs.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(18),
+                          border: mine
+                              ? Border.all(
+                                  color: cs.primary.withValues(alpha: 0.25),
+                                )
+                              : null,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${mine ? tr('Ты') : m.name} · ${relTime(m.createdAt)}',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: mine
+                                    ? cs.onPrimaryContainer.withValues(alpha: 0.80)
+                                    : cs.primary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              m.text,
+                              style: TextStyle(
+                                color: mine
+                                    ? cs.onPrimaryContainer
+                                    : cs.onSurface,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _chatCtrl,
+                onSubmitted: (_) => _submitChat(),
+                decoration: InputDecoration(
+                  hintText: tr('Сообщение в комнату…'),
+                  filled: true,
+                  fillColor: cs.surfaceContainerHigh,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(22),
+                    borderSide: BorderSide.none,
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(22),
+                    borderSide: BorderSide(
+                      color: cs.outlineVariant.withValues(alpha: 0.30),
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(22),
+                    borderSide: BorderSide(color: cs.primary, width: 1.4),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            IconButton.filled(
+              onPressed: _sendingChat ? null : _submitChat,
+              icon: const Icon(Icons.send_rounded),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildAddTrack(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    Widget buildList(List<Track> tracks) {
+      if (tracks.isEmpty) {
+        return Center(
+          child: Text(
+            tr('Ничего не найдено'),
+            style: TextStyle(color: cs.onSurfaceVariant),
+          ),
+        );
+      }
+      return ListView.builder(
+        itemCount: tracks.length,
+        itemBuilder: (_, idx) {
+          final trk = tracks[idx];
+          final key = '${trk.source}:${trk.id}';
+          final nextAdded = _addedKeys.contains('$key:after_next');
+          final endAdded = _addedKeys.contains('$key:end');
+          return ListTile(
+            tileColor: Colors.transparent,
+            leading: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: SizedBox.square(
+                dimension: 42,
+                child: trk.artwork == null
+                    ? ColoredBox(
+                        color: cs.surfaceContainerHigh,
+                        child: const Icon(Icons.music_note_rounded),
+                      )
+                    : artImage(trk.artwork!),
+              ),
+            ),
+            title: Text(trk.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle:
+                Text(trk.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
+            trailing: Wrap(
+              spacing: 6,
+              children: [
+                FilledButton.tonalIcon(
+                  onPressed: () => _addTrackToRoom(trk, 'after_next'),
+                  icon: Icon(
+                    nextAdded ? Icons.check_rounded : Icons.playlist_play_rounded,
+                    size: 17,
+                  ),
+                  label: Text(tr('После след.')),
+                ),
+                OutlinedButton.icon(
+                  onPressed: () => _addTrackToRoom(trk, 'end'),
+                  icon: Icon(
+                    endAdded ? Icons.check_rounded : Icons.add_to_queue_rounded,
+                    size: 16,
+                  ),
+                  label: Text(tr('В конец')),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+    }
+
+    return Column(
+      children: [
+        TextField(
+          controller: _searchCtrl,
+          onChanged: _onSearchChanged,
+          decoration: InputDecoration(
+            hintText: tr('Найти трек для общей очереди…'),
+            prefixIcon: const Icon(Icons.search_rounded),
+            filled: true,
+            fillColor: cs.surfaceContainerHigh,
+            border: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(20),
+              borderSide: BorderSide.none,
+            ),
+            enabledBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(20),
+              borderSide: BorderSide(
+                color: cs.outlineVariant.withValues(alpha: 0.30),
+              ),
+            ),
+            focusedBorder: OutlineInputBorder(
+              borderRadius: BorderRadius.circular(20),
+              borderSide: BorderSide(color: cs.primary, width: 1.4),
+            ),
+          ),
+        ),
+        const SizedBox(height: 10),
+        Expanded(
+          child: _searching
+              ? const Center(child: CircularProgressIndicator())
+              : _searchResults != null
+                  ? buildList(_searchResults!)
+                  : FutureBuilder<List<Track>>(
+                      future: _likesFuture,
+                      builder: (context, snap) => buildList(
+                        (snap.data ?? const <Track>[])
+                            .where((t) => t.source != 'local')
+                            .take(25)
+                            .toList(),
+                      ),
+                    ),
+        ),
+      ],
+    );
+  }
+}
+
+class _NavSelector<T> extends StatefulWidget {
+  const _NavSelector({
+    required this.nav,
+    required this.selector,
+    required this.builder,
+    this.child,
+  });
+
+  final DesktopNavController nav;
+  final T Function(DesktopNavController nav) selector;
+  final Widget Function(BuildContext context, T value, Widget? child) builder;
+  final Widget? child;
+
+  @override
+  State<_NavSelector<T>> createState() => _NavSelectorState<T>();
+}
+
+class _NavSelectorState<T> extends State<_NavSelector<T>> {
+  late T _value;
+
+  @override
+  void initState() {
+    super.initState();
+    _value = widget.selector(widget.nav);
+    widget.nav.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _NavSelector<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.nav != widget.nav) {
+      oldWidget.nav.removeListener(_onChanged);
+      widget.nav.addListener(_onChanged);
+    }
+    _value = widget.selector(widget.nav);
+  }
+
+  @override
+  void dispose() {
+    widget.nav.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  void _onChanged() {
+    if (!mounted) return;
+    final next = widget.selector(widget.nav);
+    if (next != _value) {
+      setState(() => _value = next);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      widget.builder(context, _value, widget.child);
+}
+
+class _DesktopWindowControls extends StatelessWidget {
+  const _DesktopWindowControls();
+
+  @override
+  Widget build(BuildContext context) {
+    final winSvc = WinPlatformService.instance;
+    return ValueListenableBuilder<bool>(
+      valueListenable: winSvc.windowMaximized,
+      builder: (context, maximized, _) => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _CaptionBtn(
+            tooltip: tr('Свернуть окно'),
+            icon: Icons.horizontal_rule_rounded,
+            iconSize: 15,
+            onTap: () => unawaited(winSvc.minimizeWindow()),
+          ),
+          _CaptionBtn(
+            tooltip: maximized ? tr('Восстановить') : tr('На весь экран'),
+            icon: maximized
+                ? Icons.filter_none_rounded
+                : Icons.crop_square_rounded,
+            iconSize: maximized ? 12.5 : 14,
+            onTap: () => unawaited(winSvc.toggleMaximizeWindow()),
+          ),
+          _CaptionBtn(
+            tooltip: tr('Закрыть'),
+            icon: Icons.close_rounded,
+            iconSize: 16,
+            isClose: true,
+            onTap: () => unawaited(winSvc.closeWindow()),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CaptionBtn extends StatefulWidget {
+  const _CaptionBtn({
+    required this.tooltip,
+    required this.icon,
+    required this.iconSize,
+    required this.onTap,
+    this.isClose = false,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final double iconSize;
+  final VoidCallback onTap;
+  final bool isClose;
+
+  @override
+  State<_CaptionBtn> createState() => _CaptionBtnState();
+}
+
+class _CaptionBtnState extends State<_CaptionBtn> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = _hovered
+        ? (widget.isClose
+            ? const Color(0xFFE81123)
+            : Colors.white.withValues(alpha: 0.08))
+        : Colors.transparent;
+    final fg = (_hovered && widget.isClose)
+        ? Colors.white
+        : Colors.white.withValues(alpha: _hovered ? 0.96 : 0.78);
+
+    return Tooltip(
+      message: widget.tooltip,
+      waitDuration: const Duration(milliseconds: 650),
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: widget.onTap,
+          child: SizedBox(
+            width: 46,
+            height: 32,
+            child: ColoredBox(
+              color: bg,
+              child: Center(
+                child: Icon(widget.icon, size: widget.iconSize, color: fg),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DesktopWindowResizeZones extends StatelessWidget {
+  const _DesktopWindowResizeZones();
+
+  static const double _edge = 5.0;
+  static const double _corner = 9.0;
+
+  Widget _zone({
+    required MouseCursor cursor,
+    required int htCode,
+    double? left,
+    double? right,
+    double? top,
+    double? bottom,
+    double? width,
+    double? height,
+  }) =>
+      Positioned(
+        left: left,
+        right: right,
+        top: top,
+        bottom: bottom,
+        width: width,
+        height: height,
+        child: MouseRegion(
+          cursor: cursor,
+          opaque: false,
+          child: GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onPanStart: (_) =>
+                unawaited(WinPlatformService.instance.startWindowResize(htCode)),
+          ),
+        ),
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: WinPlatformService.instance.windowMaximized,
+      builder: (context, maximized, _) {
+        if (maximized) return const SizedBox.shrink();
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            _zone(
+              cursor: SystemMouseCursors.resizeLeftRight,
+              htCode: 10,
+              left: 0,
+              top: _corner,
+              bottom: _corner,
+              width: _edge,
+            ),
+            _zone(
+              cursor: SystemMouseCursors.resizeLeftRight,
+              htCode: 11,
+              right: 0,
+              top: 32,
+              bottom: _corner,
+              width: _edge,
+            ),
+            _zone(
+              cursor: SystemMouseCursors.resizeUpDown,
+              htCode: 12,
+              top: 0,
+              left: _corner,
+              right: 140,
+              height: _edge,
+            ),
+            _zone(
+              cursor: SystemMouseCursors.resizeUpLeftDownRight,
+              htCode: 13,
+              top: 0,
+              left: 0,
+              width: _corner,
+              height: _corner,
+            ),
+            _zone(
+              cursor: SystemMouseCursors.resizeUpDown,
+              htCode: 15,
+              bottom: 0,
+              left: _corner,
+              right: _corner,
+              height: _edge,
+            ),
+            _zone(
+              cursor: SystemMouseCursors.resizeUpRightDownLeft,
+              htCode: 16,
+              bottom: 0,
+              left: 0,
+              width: _corner,
+              height: _corner,
+            ),
+            _zone(
+              cursor: SystemMouseCursors.resizeUpLeftDownRight,
+              htCode: 17,
+              bottom: 0,
+              right: 0,
+              width: _corner,
+              height: _corner,
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// Interactive horizontal column-width resizer placed seamlessly inside the
+/// `DesktopTokens.shellGap` gutter between desktop shell panes.
+class _DesktopColumnResizer extends StatefulWidget {
+  const _DesktopColumnResizer({
+    super.key,
+    required this.width,
+    required this.onDragDelta,
+    this.onDragStart,
+    this.onDragEnd,
+    this.onDoubleTap,
+  });
+
+  final double width;
+  final ValueChanged<double> onDragDelta;
+  final VoidCallback? onDragStart;
+  final VoidCallback? onDragEnd;
+  final VoidCallback? onDoubleTap;
+
+  @override
+  State<_DesktopColumnResizer> createState() => _DesktopColumnResizerState();
+}
+
+class _DesktopColumnResizerState extends State<_DesktopColumnResizer> {
+  bool _hovered = false;
+  bool _dragging = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final active = _hovered || _dragging;
+    final animOff = isAnimationsOff ||
+        MediaQuery.disableAnimationsOf(context) ||
+        !TickerMode.valuesOf(context).enabled;
+    final pillColor = _dragging
+        ? cs.primary
+        : (_hovered
+            ? cs.outlineVariant.withValues(alpha: 0.92)
+            : Colors.transparent);
+    final pillHeight = _dragging ? 64.0 : 44.0;
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeColumn,
+      onEnter: (_) {
+        if (!_hovered) setState(() => _hovered = true);
+      },
+      onExit: (_) {
+        if (_hovered) setState(() => _hovered = false);
+      },
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        dragStartBehavior: DragStartBehavior.down,
+        onHorizontalDragStart: (_) {
+          if (!_dragging) {
+            setState(() => _dragging = true);
+          }
+          widget.onDragStart?.call();
+        },
+        onHorizontalDragUpdate: (details) {
+          if (!_dragging) return;
+          widget.onDragDelta(details.delta.dx);
+        },
+        onHorizontalDragEnd: (_) {
+          if (!_dragging) return;
+          setState(() => _dragging = false);
+          widget.onDragEnd?.call();
+        },
+        onHorizontalDragCancel: () {
+          if (!_dragging) return;
+          setState(() => _dragging = false);
+          widget.onDragEnd?.call();
+        },
+        onDoubleTap: widget.onDoubleTap,
+        child: SizedBox(
+          width: widget.width,
+          child: Center(
+            child: AnimatedContainer(
+              duration: animOff
+                  ? Duration.zero
+                  : const Duration(milliseconds: 140),
+              curve: Curves.easeOutCubic,
+              width: 3.0,
+              height: pillHeight,
+              decoration: BoxDecoration(
+                color: active ? pillColor : Colors.transparent,
+                borderRadius: BorderRadius.circular(999),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

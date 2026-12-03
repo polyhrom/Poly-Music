@@ -1,0 +1,105 @@
+#!/bin/sh
+set -eu
+
+HERE="$(dirname "$(readlink -f "$0")")"
+export LD_LIBRARY_PATH="${HERE}/usr/bin/lib:${HERE}/usr/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+# Wayland compositors (KDE KWin, GNOME Mutter, Hyprland, Sway) resolve window
+# icons exclusively via `<app_id>.desktop` + hicolor icons in XDG_DATA_HOME /
+# system directories — they ignore GTK's X11 window pixmap. Register our
+# lightweight user-local .desktop entry and hicolor icons before exec so
+# portable AppImage launches display the real Poly Music icon instead of the
+# generic Wayland placeholder on the very first run.
+_sync_wayland_desktop_icon() {
+  [ -n "${HOME:-}" ] || return 0
+  DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+  APP_ID="com.polyhrom.poly_music"
+  DESKTOP_DIR="${DATA_HOME}/applications"
+  DESKTOP_FILE="${DESKTOP_DIR}/${APP_ID}.desktop"
+  ICON_ROOT="${DATA_HOME}/icons/hicolor"
+  PRIMARY_ICON="${ICON_ROOT}/256x256/apps/${APP_ID}.png"
+
+  CHANGED=0
+  for sz in 48x48 64x64 128x128 256x256 512x512; do
+    SRC_PNG="${HERE}/usr/share/icons/hicolor/${sz}/apps/${APP_ID}.png"
+    DST_DIR="${ICON_ROOT}/${sz}/apps"
+    DST_PNG="${DST_DIR}/${APP_ID}.png"
+    if [ -f "$SRC_PNG" ]; then
+      if [ ! -f "$DST_PNG" ] || ! cmp -s "$SRC_PNG" "$DST_PNG" 2>/dev/null; then
+        mkdir -p "$DST_DIR" 2>/dev/null || return 0
+        cp "$SRC_PNG" "${DST_PNG}.tmp" 2>/dev/null && mv -f "${DST_PNG}.tmp" "$DST_PNG" 2>/dev/null && CHANGED=1 || true
+      fi
+    fi
+  done
+
+  SRC_SVG="${HERE}/usr/share/icons/hicolor/scalable/apps/${APP_ID}.svg"
+  DST_SVG_DIR="${ICON_ROOT}/scalable/apps"
+  DST_SVG="${DST_SVG_DIR}/${APP_ID}.svg"
+  if [ -f "$SRC_SVG" ]; then
+    if [ ! -f "$DST_SVG" ] || ! cmp -s "$SRC_SVG" "$DST_SVG" 2>/dev/null; then
+      mkdir -p "$DST_SVG_DIR" 2>/dev/null || true
+      cp "$SRC_SVG" "${DST_SVG}.tmp" 2>/dev/null && mv -f "${DST_SVG}.tmp" "$DST_SVG" 2>/dev/null && CHANGED=1 || true
+    fi
+  fi
+
+  # Skip rewriting if a user-customized (non-AppImage-managed) desktop file exists.
+  if [ -f "$DESKTOP_FILE" ] && ! grep -q '^X-PolyMusic-Managed=appimage$' "$DESKTOP_FILE" 2>/dev/null; then
+    return 0
+  fi
+
+  # If system .deb already installed a matching desktop entry, leave system integration intact
+  # unless user has no icons or is running an AppImage with a custom path.
+  EXEC_TARGET="${APPIMAGE:-$HERE/usr/bin/poly_music}"
+  # Escape double quotes/backslashes for Desktop Entry Exec field.
+  EXEC_ESC="$(printf '%s' "$EXEC_TARGET" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  ICON_VALUE="$APP_ID"
+  if [ -f "$PRIMARY_ICON" ]; then
+    # Concrete PNG path lets KWin/GNOME show the icon immediately on first launch
+    # without waiting for icon-theme cache regeneration.
+    ICON_VALUE="$PRIMARY_ICON"
+  fi
+
+  mkdir -p "$DESKTOP_DIR" 2>/dev/null || return 0
+  TMP_DESKTOP="${DESKTOP_FILE}.tmp.$$"
+  cat > "$TMP_DESKTOP" 2>/dev/null <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Poly Music
+GenericName=Music Player
+Comment=Listen to SoundCloud, YouTube, Bandcamp and local audio
+Exec="${EXEC_ESC}" %u
+Icon=${ICON_VALUE}
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+MimeType=x-scheme-handler/polymusic;
+StartupWMClass=${APP_ID}
+StartupNotify=true
+X-PolyMusic-Managed=appimage
+EOF
+
+  if [ ! -f "$DESKTOP_FILE" ] || ! cmp -s "$TMP_DESKTOP" "$DESKTOP_FILE" 2>/dev/null; then
+    mv -f "$TMP_DESKTOP" "$DESKTOP_FILE" 2>/dev/null && CHANGED=1 || rm -f "$TMP_DESKTOP" 2>/dev/null
+  else
+    rm -f "$TMP_DESKTOP" 2>/dev/null
+  fi
+
+  if [ "$CHANGED" -eq 1 ]; then
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      update-desktop-database -q "$DESKTOP_DIR" >/dev/null 2>&1 &
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+      gtk-update-icon-cache -q -t -f "$ICON_ROOT" >/dev/null 2>&1 &
+    fi
+    if command -v kbuildsycoca6 >/dev/null 2>&1; then
+      kbuildsycoca6 --noincremental >/dev/null 2>&1 &
+    elif command -v kbuildsycoca5 >/dev/null 2>&1; then
+      kbuildsycoca5 --noincremental >/dev/null 2>&1 &
+    fi
+  fi
+}
+
+_sync_wayland_desktop_icon || true
+
+exec "$HERE/usr/bin/poly_music" "$@"

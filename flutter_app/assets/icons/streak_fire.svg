@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+  <defs>
+    <linearGradient id="polyFlameOuter" x1="12" y1="1.5" x2="12" y2="22.5" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFE047"/>
+      <stop offset="48%" stop-color="#FF7A00"/>
+      <stop offset="100%" stop-color="#FF2E54"/>
+    </linearGradient>
+    <linearGradient id="polyFlameEye" x1="12" y1="12.5" x2="12" y2="16.4" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFDF5"/>
+      <stop offset="100%" stop-color="#FFE082"/>
+    </linearGradient>
+  </defs>
+  <path d="M11.4 1.5C13.6 4.0 14.4 6.5 14.1 8.8C15.2 7.8 16.5 6.5 17.3 5.2C19.4 8.2 19.9 11.4 19.8 14.4C19.6 19.3 16.2 22.5 12.0 22.5C7.6 22.5 4.2 19.2 4.3 14.4C4.3 11.7 4.6 9.3 5.0 7.2C6.2 8.2 7.2 9.1 7.9 9.5C8.2 6.8 9.4 4.0 11.4 1.5Z" fill="url(#polyFlameOuter)"/>
+  <path d="M6.9 16.4Q11.9 9.4 17.1 15.6Q12.0 15.6 6.9 16.4Z" fill="url(#polyFlameEye)"/>
+  <circle cx="12.2" cy="14.1" r="1.58" fill="#1E0613"/>
+</svg>

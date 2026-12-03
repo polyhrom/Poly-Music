@@ -1,0 +1,3135 @@
+// Медиатека: stats tiles, Плейлисты / Любимое switch, playlist grid, playlist screen,
+// «В плейлист…» sheet and the sleep timer sheet.
+import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ScrollCacheExtent;
+import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+
+import 'api.dart';
+import 'art.dart';
+import 'artist_page.dart' show downloadsVersion;
+import 'color_pipette.dart' show buildColorToolButtons, colorToHex, isHexColorString, parseHexColor;
+import 'confirm_dialog.dart';
+import 'crop_page.dart';
+import 'desktop/desktop_dialogs.dart'
+    show showDesktopAddToPlaylistDialog, showDesktopSleepDialog;
+import 'desktop/desktop_theme_tokens.dart' show DesktopNavScope;
+import 'history.dart';
+import 'i18n.dart';
+import 'main.dart' show audio, TrackGroup, MiniPlayer, SelectAllButton;
+import 'offline_manager.dart';
+import 'player_extras.dart' show favoritesVersion, PillSwitch;
+import 'profile_page.dart' show profileVersion;
+import 'selection.dart';
+import 'settings_page.dart' show SettingsIcon, tick;
+import 'shared_playlist_page.dart';
+import 'smart_wave.dart' show toggleTrackFavoriteWithWave;
+import 'src/rust/api/core.dart';
+import 'src/rust/api/library.dart';
+import 'tile_order.dart';
+import 'week_page.dart';
+
+/// Bumped when playlists change.
+final playlistsVersion = ValueNotifier<int>(0);
+
+const _favIconsMap = <String, IconData>{
+  'favorite': Icons.favorite_rounded,
+  'local_fire_department': Icons.local_fire_department_rounded,
+  'star': Icons.star_rounded,
+  'auto_awesome': Icons.auto_awesome_rounded,
+  'bolt': Icons.bolt_rounded,
+  'headphones': Icons.headphones_rounded,
+  'album': Icons.album_rounded,
+  'diamond': Icons.diamond_rounded,
+};
+
+const _favStylePresets = <(String, String, Color, Color, Color)>[
+  ('accent', 'По теме', Color(0x00000000), Color(0x00000000), Color(0x00000000)),
+  ('violet', 'Фиолет', Color(0xFFC4ABFF), Color(0xFF5835C4), Color(0xFFF6F2FF)),
+  ('indigo', 'Индиго', Color(0xFFA5B4FC), Color(0xFF3730A3), Color(0xFFEEF2FF)),
+  ('ocean', 'Океан', Color(0xFF7CC4FF), Color(0xFF1B56B5), Color(0xFFF0F7FF)),
+  ('teal', 'Бирюза', Color(0xFF72EFDD), Color(0xFF0F766E), Color(0xFFF0FDFA)),
+  ('emerald', 'Изумруд', Color(0xFF7BE3B7), Color(0xFF136B4A), Color(0xFFEDFFF7)),
+  ('lime', 'Лайм', Color(0xFFBEF264), Color(0xFF3F6212), Color(0xFFF7FEE7)),
+  ('amber', 'Янтарь', Color(0xFFFFC078), Color(0xFFC44D12), Color(0xFFFFF7ED)),
+  ('sunset', 'Закат', Color(0xFFFFB076), Color(0xFFB83B0A), Color(0xFFFFF5EB)),
+  ('crimson', 'Рубин', Color(0xFFFF8787), Color(0xFF9E1B28), Color(0xFFFFF2F2)),
+  ('rose', 'Роза', Color(0xFFFF85B3), Color(0xFFB8326A), Color(0xFFFFF5F9)),
+  ('obsidian', 'Графит', Color(0xFFA1A1AA), Color(0xFF27272A), Color(0xFFFAFAFA)),
+];
+
+(Color, Color, Color) _resolveFavStyleColors(BuildContext context, String styleKey) {
+  final cs = Theme.of(context).colorScheme;
+  for (final s in _favStylePresets) {
+    if (s.$1 == styleKey && s.$1 != 'accent') return (s.$3, s.$4, s.$5);
+  }
+  final custom = parseHexColor(styleKey);
+  if (custom != null) {
+    final hsl = HSLColor.fromColor(custom);
+    final s = hsl.saturation < 0.08 ? hsl.saturation : hsl.saturation.clamp(0.45, 0.92);
+    final c1 = HSLColor.fromAHSL(1, hsl.hue, s, (hsl.lightness + 0.2).clamp(0.68, 0.82)).toColor();
+    final c2 = HSLColor.fromAHSL(1, (hsl.hue + 8) % 360, s, (hsl.lightness - 0.16).clamp(0.2, 0.42)).toColor();
+    final fg = HSLColor.fromAHSL(1, hsl.hue, math.min(0.6, s), 0.96).toColor();
+    return (c1, c2, fg);
+  }
+  return (
+    cs.tertiaryContainer,
+    Color.lerp(cs.tertiaryContainer, cs.primaryContainer, 0.55) ?? cs.primaryContainer,
+    cs.onTertiaryContainer,
+  );
+}
+
+Widget favTileCoverWidget(BuildContext context, {double? iconSize}) {
+  final tl = TileOrder.instance;
+  final custom = tl.favCover;
+  if (custom != null && custom.isNotEmpty) {
+    return artImage(custom);
+  }
+  final (c1, c2, fg) = _resolveFavStyleColors(context, tl.favStyle);
+  final icon = _favIconsMap[tl.favIcon] ?? Icons.favorite_rounded;
+  return LayoutBuilder(builder: (context, c) {
+    final sz = iconSize ?? (c.maxWidth.isFinite && c.maxWidth > 0 ? c.maxWidth * 0.42 : 48.0);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [c1, c2],
+        ),
+      ),
+      child: Center(child: Icon(icon, size: sz, color: fg)),
+    );
+  });
+}
+
+Future<String?> _pickAndUploadSquareCover(BuildContext context) async {
+  if (kIsWeb) {
+    final res = await FilePicker.pickFiles(type: FileType.image);
+    if (res.isEmpty) return null;
+    final bytes = await res.first.readAsBytes();
+    return Api.instance.uploadCover(bytes);
+  }
+  final croppedPath = await pickAndCrop(
+    context,
+    shape: CropShape.rect,
+    aspectRatio: 1.0,
+    maxWidth: 512,
+    maxHeight: 512,
+  );
+  if (croppedPath == null) return null;
+  if (Api.instance.signedIn) {
+    final bytes = await File(croppedPath).readAsBytes();
+    return Api.instance.uploadCover(bytes);
+  }
+  final dir = await getApplicationSupportDirectory();
+  final dst = '${dir.path}/tile_cover_${DateTime.now().millisecondsSinceEpoch}.jpg';
+  await File(croppedPath).copy(dst);
+  return Uri.file(dst).toString();
+}
+
+Future<void> showCustomizeFavoritesSheet(BuildContext context) async {
+  await TileOrder.instance.load();
+  if (!context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  var busy = false;
+  await showModalBottomSheet(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    constraints: const BoxConstraints(maxWidth: 540),
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setSheet) {
+        final cs = Theme.of(ctx).colorScheme;
+        final tl = TileOrder.instance;
+        final hasImg = tl.favCover != null && tl.favCover!.isNotEmpty;
+        final isDefault = !hasImg && tl.favIcon == 'favorite' && tl.favStyle == 'accent';
+        void notifyAll() {
+          favoritesVersion.value++;
+          playlistsVersion.value++;
+          profileVersion.value++;
+        }
+
+        return SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(tr('Оформление плитки'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  child: Row(children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(22),
+                      child: SizedBox.square(
+                        dimension: 84,
+                        child: favTileCoverWidget(ctx, iconSize: 36),
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(tr('Любимое'), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+                          const SizedBox(height: 2),
+                          Text(
+                            tr('Синхронизируется между телефоном и сайтом'),
+                            style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(spacing: 8, runSpacing: 8, children: [
+                            FilledButton.tonalIcon(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(horizontal: 12),
+                              ),
+                              onPressed: busy
+                                  ? null
+                                  : () async {
+                                      setSheet(() => busy = true);
+                                      try {
+                                        final url = await _pickAndUploadSquareCover(ctx);
+                                        if (url != null) {
+                                          await tl.setFavVisual(cover: url);
+                                          notifyAll();
+                                          messenger.showSnackBar(SnackBar(content: Text(tr('Обложка обновлена'))));
+                                        }
+                                      } catch (_) {
+                                        messenger.showSnackBar(SnackBar(content: Text(tr('Не удалось загрузить обложку'))));
+                                      } finally {
+                                        if (ctx.mounted) setSheet(() => busy = false);
+                                      }
+                                    },
+                              icon: busy
+                                  ? const SizedBox.square(dimension: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                                  : const Icon(Icons.photo_library_rounded, size: 18),
+                              label: Text(tr('Загрузить из галереи')),
+                            ),
+                            if (!isDefault)
+                              IconButton.filledTonal(
+                                visualDensity: VisualDensity.compact,
+                                tooltip: tr('Сбросить оформление'),
+                                onPressed: busy
+                                    ? null
+                                    : () async {
+                                        if (!await showPolyConfirmDialog(
+                                          ctx,
+                                          title: tr('Сбросить оформление?'),
+                                          message: tr('Обложка, значок и палитра плитки «Любимое» вернутся к стандартным.'),
+                                          isDanger: false,
+                                        )) {
+                                          return;
+                                        }
+                                        await tl.resetFavVisual();
+                                        notifyAll();
+                                        if (ctx.mounted) setSheet(() {});
+                                        messenger.showSnackBar(SnackBar(content: Text(tr('Оформление сброшено'))));
+                                      },
+                                icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                              ),
+                          ]),
+                        ],
+                      ),
+                    ),
+                  ]),
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  tr('Значок').toUpperCase(),
+                  style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 0.8, color: cs.primary),
+                ),
+                const SizedBox(height: 8),
+                GridView.count(
+                  crossAxisCount: 4,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 1.55,
+                  children: [
+                    for (final e in _favIconsMap.entries)
+                      Builder(builder: (_) {
+                        final on = !hasImg && tl.favIcon == e.key;
+                        return Material(
+                          color: on ? cs.primaryContainer : cs.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(16),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () async {
+                              tick();
+                              await tl.setFavVisual(icon: e.key, clearCover: true);
+                              notifyAll();
+                              if (ctx.mounted) setSheet(() {});
+                            },
+                            child: Center(
+                              child: Icon(e.value, size: 24, color: on ? cs.onPrimaryContainer : cs.onSurfaceVariant),
+                            ),
+                          ),
+                        );
+                      }),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Builder(builder: (_) {
+                  final customHex = !hasImg && isHexColorString(tl.favStyle);
+                  final seedColor = parseHexColor(tl.favStyle) ?? _resolveFavStyleColors(ctx, tl.favStyle).$1;
+                  return Row(
+                    children: [
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Text(
+                              tr('Палитра').toUpperCase(),
+                              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, letterSpacing: 0.8, color: cs.primary),
+                            ),
+                            if (customHex) ...[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: cs.primaryContainer,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  tl.favStyle.toUpperCase(),
+                                  style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: cs.onPrimaryContainer),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      for (final (idx, tool) in buildColorToolButtons(
+                        context: ctx,
+                        currentColor: seedColor,
+                        isCustomSelected: customHex,
+                        size: 34,
+                        onColorPicked: (picked) async {
+                          tick();
+                          await tl.setFavVisual(style: colorToHex(picked), clearCover: true);
+                          notifyAll();
+                          if (ctx.mounted) setSheet(() {});
+                        },
+                      ).indexed) ...[
+                        if (idx > 0) const SizedBox(width: 8),
+                        tool,
+                      ],
+                    ],
+                  );
+                }),
+                const SizedBox(height: 8),
+                GridView.count(
+                  crossAxisCount: 2,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 8,
+                  crossAxisSpacing: 8,
+                  childAspectRatio: 3.4,
+                  children: [
+                    for (final s in _favStylePresets)
+                      Builder(builder: (_) {
+                        final on = !hasImg && tl.favStyle == s.$1;
+                        final (c1, c2, _) = _resolveFavStyleColors(ctx, s.$1);
+                        return Material(
+                          color: on ? cs.primaryContainer : cs.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(14),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () async {
+                              tick();
+                              await tl.setFavVisual(style: s.$1, clearCover: true);
+                              notifyAll();
+                              if (ctx.mounted) setSheet(() {});
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              child: Row(children: [
+                                Container(
+                                  width: 20,
+                                  height: 20,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    gradient: LinearGradient(colors: [c1, c2], begin: Alignment.topLeft, end: Alignment.bottomRight),
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    tr(s.$2),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: on ? cs.onPrimaryContainer : cs.onSurface,
+                                    ),
+                                  ),
+                                ),
+                              ]),
+                            ),
+                          ),
+                        );
+                      }),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    ),
+  );
+}
+
+Future<void> showCustomizePlaylistCoverSheet(BuildContext context, PlaylistInfo p) async {
+  await TileOrder.instance.load();
+  if (!context.mounted) return;
+  final messenger = ScaffoldMessenger.of(context);
+  final tl = TileOrder.instance;
+  final hasCustom = tl.playlistCover(p.id) != null;
+  final choice = await showModalBottomSheet<String>(
+    context: context,
+    showDragHandle: true,
+    constraints: const BoxConstraints(maxWidth: 480),
+    builder: (ctx) => SafeArea(
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        ListTile(
+          tileColor: Colors.transparent,
+          leading: const Icon(Icons.photo_library_rounded),
+          title: Text(tr('Загрузить из галереи')),
+          subtitle: Text(tr('Синхронизируется между телефоном и сайтом')),
+          onTap: () => Navigator.pop(ctx, 'pick'),
+        ),
+        if (hasCustom)
+          ListTile(
+            tileColor: Colors.transparent,
+            leading: const Icon(Icons.delete_outline_rounded),
+            title: Text(tr('Сбросить обложку')),
+            onTap: () => Navigator.pop(ctx, 'reset'),
+          ),
+      ]),
+    ),
+  );
+  if (choice == null || !context.mounted) return;
+  if (choice == 'reset') {
+    if (!await showPolyConfirmDialog(
+      context,
+      title: tr('Сбросить обложку?'),
+      message: tr('Своя обложка плейлиста «{n}» будет удалена.').replaceAll('{n}', p.name),
+    )) {
+      return;
+    }
+    await tl.setPlaylistCover(p.id, null);
+    playlistsVersion.value++;
+    profileVersion.value++;
+    messenger.showSnackBar(SnackBar(content: Text(tr('Обложка сброшена'))));
+    return;
+  }
+  try {
+    final url = await _pickAndUploadSquareCover(context);
+    if (url != null) {
+      await tl.setPlaylistCover(p.id, url);
+      playlistsVersion.value++;
+      profileVersion.value++;
+      messenger.showSnackBar(SnackBar(content: Text(tr('Обложка обновлена'))));
+    }
+  } catch (_) {
+    messenger.showSnackBar(SnackBar(content: Text(tr('Не удалось загрузить обложку'))));
+  }
+}
+
+bool trackMatchesQuery(Track t, String rawQuery) {
+  final q = rawQuery.trim().toLowerCase();
+  if (q.isEmpty) return true;
+  return t.title.toLowerCase().contains(q) || t.artist.toLowerCase().contains(q);
+}
+
+/// Compact M3 stadium filter pill (kept exported for SharedPlaylistPage & sheets).
+class PlaylistSearchPill extends StatelessWidget {
+  const PlaylistSearchPill({
+    super.key,
+    required this.controller,
+    required this.hint,
+    required this.onChanged,
+    this.autofocus = true,
+  });
+
+  final TextEditingController controller;
+  final String hint;
+  final ValueChanged<String> onChanged;
+  final bool autofocus;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 44,
+      child: ValueListenableBuilder<TextEditingValue>(
+        valueListenable: controller,
+        builder: (context, val, _) => TextField(
+          controller: controller,
+          autofocus: autofocus,
+          onChanged: onChanged,
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+          decoration: InputDecoration(
+            hintText: hint,
+            hintStyle: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
+            filled: true,
+            fillColor: cs.surfaceContainerHigh,
+            isDense: true,
+            contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            prefixIcon: Icon(Icons.search_rounded, size: 20, color: cs.onSurfaceVariant),
+            prefixIconConstraints: const BoxConstraints(minWidth: 40, minHeight: 44),
+            suffixIcon: val.text.isEmpty
+                ? null
+                : IconButton(
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 18,
+                    icon: Icon(Icons.close_rounded, color: cs.onSurfaceVariant),
+                    onPressed: () {
+                      controller.clear();
+                      onChanged('');
+                    },
+                  ),
+            border: const OutlineInputBorder(
+              borderRadius: BorderRadius.all(Radius.circular(22)),
+              borderSide: BorderSide.none,
+            ),
+            enabledBorder: const OutlineInputBorder(
+              borderRadius: BorderRadius.all(Radius.circular(22)),
+              borderSide: BorderSide.none,
+            ),
+            focusedBorder: const OutlineInputBorder(
+              borderRadius: BorderRadius.all(Radius.circular(22)),
+              borderSide: BorderSide.none,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Round action buttons next to a list header — all the same size, scaled on narrow screens.
+ButtonStyle _roundBtnFor(BuildContext context) {
+  final w = MediaQuery.sizeOf(context).width;
+  final s = w < 325 ? 38.0 : (w < 375 ? 42.0 : 48.0);
+  return IconButton.styleFrom(
+    fixedSize: Size.square(s),
+    minimumSize: Size.square(s),
+    padding: EdgeInsets.zero,
+    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    iconSize: s <= 38 ? 19 : 22,
+  );
+}
+
+/// «Все треки 142» with round actions on the right.
+class _ListHeader extends StatelessWidget {
+  const _ListHeader({required this.title, required this.count, this.actions = const []});
+  final String title;
+  final int count;
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    final compact = MediaQuery.sizeOf(context).width < 340;
+    return Padding(
+      padding: const EdgeInsets.only(left: 4),
+      child: Row(children: [
+        Expanded(
+          child: Text.rich(
+            TextSpan(children: [
+              TextSpan(text: title, style: t.textTheme.titleLarge),
+              TextSpan(text: '  $count', style: t.textTheme.titleSmall?.copyWith(color: t.colorScheme.onSurfaceVariant)),
+            ]),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+        for (final a in actions) Padding(padding: EdgeInsets.only(left: compact ? 6 : 8), child: a),
+      ]),
+    );
+  }
+}
+
+String tracksWord(int n) {
+  final m10 = n % 10, m100 = n % 100;
+  if (appLang.value != 'ru') return n == 1 ? '$n track' : '$n tracks';
+  if (m10 == 1 && m100 != 11) return '$n трек';
+  if (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) return '$n трека';
+  return '$n треков';
+}
+
+bool _trackMatchesQueryLower(Track t, String qLower) {
+  return t.title.toLowerCase().contains(qLower) || t.artist.toLowerCase().contains(qLower);
+}
+
+class _InlineM3SearchBar extends StatelessWidget {
+  const _InlineM3SearchBar({
+    required this.controller,
+    required this.focusNode,
+    required this.hint,
+    required this.onChanged,
+    required this.onClose,
+    this.compact = false,
+  });
+
+  final TextEditingController controller;
+  final FocusNode focusNode;
+  final String hint;
+  final ValueChanged<String> onChanged;
+  final VoidCallback onClose;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      constraints: BoxConstraints(minHeight: compact ? 40 : 46),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(24),
+      ),
+      alignment: Alignment.center,
+      child: TextField(
+        controller: controller,
+        focusNode: focusNode,
+        onChanged: onChanged,
+        textInputAction: TextInputAction.search,
+        style: TextStyle(fontSize: compact ? 14 : 15),
+        decoration: InputDecoration(
+          isDense: true,
+          hintText: hint,
+          hintStyle: TextStyle(fontSize: compact ? 14 : 15, color: cs.onSurfaceVariant),
+          prefixIcon: Icon(Icons.search_rounded, size: 20, color: cs.onSurfaceVariant),
+          prefixIconConstraints: const BoxConstraints(minWidth: 42, minHeight: 38),
+          suffixIcon: IconButton(
+            tooltip: tr('Закрыть поиск'),
+            visualDensity: VisualDensity.compact,
+            icon: Icon(Icons.close_rounded, size: 20, color: cs.onSurfaceVariant),
+            onPressed: onClose,
+          ),
+          border: InputBorder.none,
+          contentPadding: EdgeInsets.symmetric(vertical: compact ? 9 : 12),
+        ),
+      ),
+    );
+  }
+}
+
+class LibraryPage extends StatefulWidget {
+  const LibraryPage({super.key});
+  @override
+  State<LibraryPage> createState() => _LibraryPageState();
+}
+
+class _LibraryPageState extends State<LibraryPage> {
+  int view = 0;
+  bool _searching = false;
+  String _query = '';
+  final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
+
+  @override
+  void initState() {
+    super.initState();
+    if (TileOrder.instance.order.isEmpty) {
+      TileOrder.instance.load().then((_) {
+        if (mounted) setState(() {});
+      }).catchError((_) {});
+    }
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
+  void _toggleSearch() {
+    tick();
+    setState(() {
+      _searching = !_searching;
+      if (!_searching) {
+        _query = '';
+        _searchCtrl.clear();
+      }
+    });
+    if (_searching) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _searchFocus.requestFocus();
+      });
+    } else {
+      _searchFocus.unfocus();
+    }
+  }
+
+  void _closeSearch() {
+    if (!_searching && _query.isEmpty) return;
+    setState(() {
+      _searching = false;
+      _query = '';
+      _searchCtrl.clear();
+    });
+    _searchFocus.unfocus();
+  }
+
+  Widget _buildViewToggleButton(BuildContext context, {ButtonStyle? style}) {
+    final isList = TileOrder.instance.isListView;
+    return IconButton.filledTonal(
+      style: style,
+      tooltip: isList ? tr('Вид плитками') : tr('Вид списка'),
+      onPressed: () async {
+        tick();
+        await TileOrder.instance.toggleView();
+        playlistsVersion.value++;
+        if (mounted) setState(() {});
+      },
+      icon: Icon(isList ? Icons.grid_view_rounded : Icons.format_list_bulleted_rounded),
+    );
+  }
+
+  Widget _buildLandscapeTopBar(BuildContext context, ThemeData t) {
+    return LayoutBuilder(
+      builder: (context, c) {
+        final barW = c.maxWidth;
+        final btnCount = view == 0 ? 4 : 3;
+        final ultraNarrow = barW < (view == 0 ? 390 : 350);
+        final btnDim = barW < 310 ? 30.0 : (ultraNarrow ? 32.0 : 36.0);
+        final btnGap = ultraNarrow ? 4.0 : 6.0;
+        final btnStyle = IconButton.styleFrom(
+          visualDensity: VisualDensity.compact,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          minimumSize: Size.square(btnDim),
+          fixedSize: Size.square(btnDim),
+          padding: EdgeInsets.zero,
+          iconSize: barW < 310 ? 16 : (ultraNarrow ? 17 : 19),
+        );
+        final showSwitchIcons = barW >= (view == 0 ? 480 : 440);
+        final maxAvailForSwitch = math.max(
+          76.0,
+          barW - (btnDim * btnCount + btnGap * (btnCount - 1) + (ultraNarrow ? 68.0 : 104.0)),
+        );
+        final switchMaxW = math.min(showSwitchIcons ? 224.0 : 172.0, maxAvailForSwitch);
+        return Row(
+          children: [
+            Expanded(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  tr('Медиатека'),
+                  maxLines: 1,
+                  style: t.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+                ),
+              ),
+            ),
+            SizedBox(width: ultraNarrow ? 6 : 8),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: switchMaxW),
+              child: PillSwitch(
+                dense: true,
+                items: [
+                  (showSwitchIcons ? Icons.queue_music_rounded : null, tr('Плейлисты')),
+                  (showSwitchIcons ? Icons.music_note_rounded : null, tr('Треки')),
+                ],
+                selected: view,
+                onChanged: (i) {
+                  if (i != 1) _tracksSel?.clear();
+                  setState(() => view = i);
+                },
+              ),
+            ),
+            SizedBox(width: ultraNarrow ? 6 : 8),
+            _searching
+                ? IconButton.filled(
+                    style: btnStyle,
+                    tooltip: tr('Поиск по медиатеке'),
+                    onPressed: _toggleSearch,
+                    icon: const Icon(Icons.search_rounded),
+                  )
+                : IconButton.filledTonal(
+                    style: btnStyle,
+                    tooltip: tr('Поиск по медиатеке'),
+                    onPressed: _toggleSearch,
+                    icon: const Icon(Icons.search_rounded),
+                  ),
+            if (view == 0) ...[
+              SizedBox(width: btnGap),
+              _buildViewToggleButton(context, style: btnStyle),
+            ],
+            SizedBox(width: btnGap),
+            IconButton.filledTonal(
+              style: btnStyle,
+              tooltip: tr('История'),
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryPage())),
+              icon: const Icon(Icons.history_rounded),
+            ),
+            SizedBox(width: btnGap),
+            IconButton.filledTonal(
+              style: btnStyle,
+              tooltip: tr('Новый плейлист'),
+              onPressed: () => newPlaylistDialog(context),
+              icon: const Icon(Icons.add_rounded),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  TrackSelection? _tracksSel;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    final mqSize = MediaQuery.sizeOf(context);
+    final screenW = mqSize.width;
+    final isShort = mqSize.height < 460;
+    final hPad = screenW < 315 ? 10.0 : (screenW < 360 ? 12.0 : 16.0);
+    final topBtnStyle = screenW < 370
+        ? IconButton.styleFrom(
+            visualDensity: VisualDensity.compact,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            minimumSize: Size.square(screenW < 325 ? 36 : 40),
+            fixedSize: Size.square(screenW < 325 ? 36 : 40),
+            padding: EdgeInsets.zero,
+            iconSize: screenW < 325 ? 19 : 21,
+          )
+        : null;
+    final searchHint = view == 0 ? tr('Поиск плейлистов и треков…') : tr('Поиск по трекам…');
+    return WithSelection(
+      floating: view == 1,
+      allTracks: () => _latestAllVisible,
+      builder: (context, sel) {
+        _tracksSel = sel;
+        final topPad = isShort ? 8.0 : 12.0;
+        final bottomPad = sel.active && view == 1 ? 88.0 : (isShort ? 20.0 : 24.0);
+        final list = CustomScrollView(
+          scrollCacheExtent: const ScrollCacheExtent.pixels(450.0),
+          slivers: [
+            SliverPadding(
+              padding: EdgeInsets.fromLTRB(hPad, topPad, hPad, 0),
+              sliver: SliverList.list(
+                children: [
+                  if (isShort) ...[
+                    _buildLandscapeTopBar(context, t),
+                    if (_searching) ...[
+                      const SizedBox(height: 8),
+                      _InlineM3SearchBar(
+                        controller: _searchCtrl,
+                        focusNode: _searchFocus,
+                        hint: searchHint,
+                        compact: true,
+                        onChanged: (v) => setState(() => _query = v),
+                        onClose: _closeSearch,
+                      ),
+                    ],
+                    const SizedBox(height: 10),
+                  ] else ...[
+                    Row(children: [
+                      Expanded(
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerLeft,
+                          child: Text(tr('Медиатека'), maxLines: 1, style: t.textTheme.headlineLarge),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      _searching
+                          ? IconButton.filled(
+                              style: topBtnStyle,
+                              tooltip: tr('Поиск по медиатеке'),
+                              onPressed: _toggleSearch,
+                              icon: const Icon(Icons.search_rounded),
+                            )
+                          : IconButton.filledTonal(
+                              style: topBtnStyle,
+                              tooltip: tr('Поиск по медиатеке'),
+                              onPressed: _toggleSearch,
+                              icon: const Icon(Icons.search_rounded),
+                            ),
+                      SizedBox(width: screenW < 340 ? 6 : 8),
+                      IconButton.filledTonal(
+                        style: topBtnStyle,
+                        tooltip: tr('История'),
+                        onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const HistoryPage())),
+                        icon: const Icon(Icons.history_rounded),
+                      ),
+                      SizedBox(width: screenW < 340 ? 6 : 8),
+                      IconButton.filledTonal(
+                        style: topBtnStyle,
+                        tooltip: tr('Новый плейлист'),
+                        onPressed: () => newPlaylistDialog(context),
+                        icon: const Icon(Icons.add_rounded),
+                      ),
+                    ]),
+                    if (_searching) ...[
+                      const SizedBox(height: 12),
+                      _InlineM3SearchBar(
+                        controller: _searchCtrl,
+                        focusNode: _searchFocus,
+                        hint: searchHint,
+                        onChanged: (v) => setState(() => _query = v),
+                        onClose: _closeSearch,
+                      ),
+                    ],
+                    const SizedBox(height: 14),
+                    if (!_searching || _query.trim().isEmpty) ...[
+                      GestureDetector(onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const WeekPage())), child: const _StatsRow()),
+                      const SizedBox(height: 16),
+                    ],
+                    Row(
+                      children: [
+                        Expanded(
+                          child: PillSwitch(
+                            items: [(Icons.queue_music_rounded, tr('Плейлисты')), (Icons.music_note_rounded, tr('Треки'))],
+                            selected: view,
+                            onChanged: (i) {
+                              if (i == view) return;
+                              if (i != 1) sel.clear();
+                              setState(() => view = i);
+                            },
+                          ),
+                        ),
+                        if (view == 0) ...[
+                          SizedBox(width: screenW < 340 ? 6 : 8),
+                          _buildViewToggleButton(
+                            context,
+                            style: IconButton.styleFrom(
+                              fixedSize: Size.square(mqSize.height < 520 || screenW < 340 ? 40 : 46),
+                              minimumSize: Size.square(mqSize.height < 520 || screenW < 340 ? 40 : 46),
+                              padding: EdgeInsets.zero,
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              iconSize: screenW < 340 ? 19 : 21,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                ],
+              ),
+            ),
+            if (view == 0)
+              _PlaylistGrid(query: _query, hPad: hPad, bottomPad: bottomPad)
+            else
+              _AllTracks(query: _query, selection: sel, hPad: hPad, bottomPad: bottomPad),
+          ],
+        );
+        if (screenW >= 900) {
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 900), child: list),
+          );
+        }
+        return list;
+      },
+    );
+  }
+}
+
+class _StatsRow extends StatefulWidget {
+  const _StatsRow();
+  @override
+  State<_StatsRow> createState() => _StatsRowState();
+}
+
+class _StatsRowState extends State<_StatsRow> {
+  static Stats? _lastStats;
+  Stats? _stats = _lastStats;
+  Timer? _debounce;
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    historyVersion.addListener(_scheduleRefresh);
+    favoritesVersion.addListener(_scheduleRefresh);
+    playlistsVersion.addListener(_scheduleRefresh);
+    _refresh();
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    historyVersion.removeListener(_scheduleRefresh);
+    favoritesVersion.removeListener(_scheduleRefresh);
+    playlistsVersion.removeListener(_scheduleRefresh);
+    super.dispose();
+  }
+
+  void _scheduleRefresh() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 160), _refresh);
+  }
+
+  Future<void> _refresh() async {
+    if (_loading) return;
+    _loading = true;
+    try {
+      final s = await stats();
+      _lastStats = s;
+      if (mounted &&
+          (_stats == null ||
+              _stats!.plays != s.plays ||
+              (_stats!.hours - s.hours).abs() > 0.01 ||
+              _stats!.topArtist != s.topArtist)) {
+        setState(() => _stats = s);
+      }
+    } catch (_) {} finally {
+      _loading = false;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final mq = MediaQuery.of(context);
+    final w = mq.size.width;
+    final gap = w < 340 ? 6.0 : 8.0;
+    final pad = w < 325
+        ? const EdgeInsets.fromLTRB(9, 10, 7, 10)
+        : (w < 380 ? const EdgeInsets.fromLTRB(11, 12, 8, 12) : const EdgeInsets.fromLTRB(14, 14, 10, 14));
+    final valH = math.max(28.0, mq.textScaler.scale(24.0));
+    final s = _stats;
+    final h = s?.hours ?? 0;
+    final tiles = [
+      (s?.topArtist ?? '—', tr('топ-артист')),
+      (h >= 10 ? '${h.round()} ${tr('ч')}' : '${h.toStringAsFixed(1).replaceAll('.', ',')} ${tr('ч')}', tr('прослушано')),
+      ('${s?.plays ?? 0}', tr('прослушиваний')),
+    ];
+    return Row(children: [
+      for (var i = 0; i < tiles.length; i++) ...[
+        if (i > 0) SizedBox(width: gap),
+        Expanded(
+          child: Container(
+            padding: pad,
+            decoration: BoxDecoration(color: i == 0 ? cs.tertiaryContainer : cs.surfaceContainer, borderRadius: BorderRadius.circular(w < 340 ? 20 : 24)),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              SizedBox(
+                height: valH,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerLeft,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 160),
+                    child: Text(tiles[i].$1, maxLines: 1, overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: i == 0 ? cs.onTertiaryContainer : cs.onSurface)),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 2),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  tiles[i].$2,
+                  maxLines: 1,
+                  softWrap: false,
+                  style: TextStyle(fontSize: 12, color: i == 0 ? cs.onTertiaryContainer : cs.onSurfaceVariant),
+                ),
+              ),
+            ]),
+          ),
+        ),
+      ],
+    ]);
+  }
+}
+
+class _BatchOfflineButton extends StatefulWidget {
+  const _BatchOfflineButton({
+    required this.targetId,
+    required this.label,
+    required this.tracks,
+    required this.style,
+  });
+
+  final String targetId;
+  final String label;
+  final List<Track> tracks;
+  final ButtonStyle? style;
+
+  @override
+  State<_BatchOfflineButton> createState() => _BatchOfflineButtonState();
+}
+
+class _BatchOfflineButtonState extends State<_BatchOfflineButton> {
+  bool _allDone = false;
+
+  @override
+  void initState() {
+    super.initState();
+    downloadsVersion.addListener(_recheck);
+    _recheck();
+  }
+
+  @override
+  void didUpdateWidget(covariant _BatchOfflineButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.targetId != widget.targetId || oldWidget.tracks.length != widget.tracks.length) {
+      _recheck();
+    }
+  }
+
+  @override
+  void dispose() {
+    downloadsVersion.removeListener(_recheck);
+    super.dispose();
+  }
+
+  Future<void> _recheck() async {
+    if (kIsWeb) return;
+    final ok = await OfflineManager.instance.areAllDownloaded(widget.tracks);
+    if (mounted && ok != _allDone) setState(() => _allDone = ok);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (kIsWeb) return const SizedBox.shrink();
+    final remote = [for (final t in widget.tracks) if (t.source != 'local') t];
+    if (remote.isEmpty) return const SizedBox.shrink();
+    final cs = Theme.of(context).colorScheme;
+    return ValueListenableBuilder<BatchDownloadState?>(
+      valueListenable: OfflineManager.instance.batch,
+      builder: (context, batch, _) {
+        final active = batch != null && batch.targetId == widget.targetId;
+        if (active) {
+          return IconButton.filledTonal(
+            style: widget.style,
+            tooltip: '${tr('Отменить загрузку')} (${batch.done + batch.failed}/${batch.total})',
+            onPressed: () {
+              tick();
+              OfflineManager.instance.cancelBatch();
+            },
+            icon: Stack(
+              alignment: Alignment.center,
+              children: [
+                SizedBox.square(
+                  dimension: 22,
+                  child: CircularProgressIndicator(
+                    value: batch.progress > 0 ? batch.progress : null,
+                    strokeWidth: 2.2,
+                  ),
+                ),
+                const Icon(Icons.close_rounded, size: 12),
+              ],
+            ),
+          );
+        }
+        return IconButton.filledTonal(
+          style: widget.style,
+          tooltip: _allDone ? tr('Удалить из офлайна') : tr('Скачать всё для офлайна'),
+          onPressed: () async {
+            tick();
+            if (_allDone) {
+              if (!await showPolyConfirmDialog(
+                context,
+                title: tr('Удалить загрузки?'),
+                message: tr('Треки из «{n}» останутся в медиатеке, но без интернета играть не будут.').replaceAll('{n}', widget.label),
+              )) {
+                return;
+              }
+              await OfflineManager.instance.removeDownloads(remote);
+              if (mounted) setState(() => _allDone = false);
+              return;
+            }
+            await OfflineManager.instance.downloadBatch(
+              context,
+              targetId: widget.targetId,
+              label: widget.label,
+              tracks: remote,
+            );
+          },
+          icon: Icon(
+            _allDone ? Icons.download_done_rounded : Icons.download_rounded,
+            color: _allDone ? cs.primary : null,
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Liked tracks — the «Любимое» tile among the playlists (appears with the first like).
+class FavoritesPage extends StatefulWidget {
+  const FavoritesPage({super.key, this.favoritesLoader});
+
+  /// Optional test hook to inject favorites without Rust FFI initialization.
+  final Future<List<Track>> Function()? favoritesLoader;
+
+  @override
+  State<FavoritesPage> createState() => _FavoritesPageState();
+}
+
+class _FavoritesPageState extends State<FavoritesPage> {
+  static List<Track> _cachedFavs = const [];
+  bool _searching = false;
+  String _query = '';
+  final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
+  late List<Track> _favs = widget.favoritesLoader != null ? const [] : _cachedFavs;
+  late bool _loaded = widget.favoritesLoader == null && _cachedFavs.isNotEmpty;
+  Timer? _debounce;
+  bool _loading = false;
+
+  void _onFavsChanged() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 90), _loadFavs);
+  }
+
+  Future<void> _loadFavs() async {
+    if (_loading) return;
+    _loading = true;
+    try {
+      final list = await (widget.favoritesLoader != null ? widget.favoritesLoader!() : favorites());
+      if (widget.favoritesLoader == null) _cachedFavs = list;
+      if (mounted) {
+        setState(() {
+          _favs = list;
+          _loaded = true;
+        });
+      }
+    } catch (_) {
+      if (mounted && !_loaded) setState(() => _loaded = true);
+    } finally {
+      _loading = false;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    favoritesVersion.addListener(_onFavsChanged);
+    _loadFavs();
+    if (widget.favoritesLoader == null && TileOrder.instance.order.isEmpty) {
+      TileOrder.instance.load().then((_) {
+        if (mounted) setState(() {});
+      }).catchError((_) {});
+    }
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    favoritesVersion.removeListener(_onFavsChanged);
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
+  List<Track> _visibleTracks() {
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return _favs;
+    return [for (final t in _favs) if (_trackMatchesQueryLower(t, q)) t];
+  }
+
+  void _toggleSearch() {
+    tick();
+    setState(() {
+      _searching = !_searching;
+      if (!_searching) {
+        _query = '';
+        _searchCtrl.clear();
+      }
+    });
+    if (_searching) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _searchFocus.requestFocus();
+      });
+    } else {
+      _searchFocus.unfocus();
+    }
+  }
+
+  void _closeSearch() {
+    if (!_searching && _query.isEmpty) return;
+    setState(() {
+      _searching = false;
+      _query = '';
+      _searchCtrl.clear();
+    });
+    _searchFocus.unfocus();
+  }
+
+  @override
+  Widget build(BuildContext context) => WithSelection(builder: _page, allTracks: _visibleTracks, floating: false);
+
+  Widget _page(BuildContext context, TrackSelection sel) {
+    final t = Theme.of(context);
+    final mq = MediaQuery.of(context);
+    final w = mq.size.width;
+    final h = mq.size.height;
+    final coverD = h < 500 ? 112.0 : (h < 640 || w < 340 ? 152.0 : 200.0);
+    final hPad = w < 340 ? 12.0 : 16.0;
+    final appBarBtnStyle = w < 350 ? IconButton.styleFrom(visualDensity: VisualDensity.compact, tapTargetSize: MaterialTapTargetSize.shrinkWrap) : null;
+    final hasFilter = _searching && _query.trim().isNotEmpty;
+    return Scaffold(
+      bottomNavigationBar: sel.active
+          ? SelectionBar(
+              selection: sel,
+              onRemove: (ts) async {
+                for (final x in ts) {
+                  await toggleTrackFavoriteWithWave(x);
+                }
+                favoritesVersion.value++;
+              },
+            )
+          : const SafeArea(top: false, child: Column(mainAxisSize: MainAxisSize.min, children: [MiniPlayer()])),
+      appBar: AppBar(actions: [
+        IconButton(
+          style: appBarBtnStyle,
+          isSelected: _searching,
+          tooltip: tr('Поиск в плейлисте'),
+          icon: const Icon(Icons.search_rounded),
+          onPressed: _toggleSearch,
+        ),
+        SelectAllButton(selection: sel),
+        IconButton(
+          style: appBarBtnStyle,
+          tooltip: tr('Оформление плитки'),
+          icon: const Icon(Icons.palette_outlined),
+          onPressed: () => showCustomizeFavoritesSheet(context),
+        ),
+        PinButton(id: favTileId, style: appBarBtnStyle),
+      ]),
+      body: Builder(
+        builder: (context) {
+          final content = Column(
+            children: [
+              if (_searching)
+                Padding(
+                  padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 8),
+                  child: _InlineM3SearchBar(
+                    controller: _searchCtrl,
+                    focusNode: _searchFocus,
+                    hint: tr('Поиск в любимом…'),
+                    compact: h < 460,
+                    onChanged: (v) => setState(() => _query = v),
+                    onClose: _closeSearch,
+                  ),
+                ),
+              Expanded(
+                child: CustomScrollView(
+                  scrollCacheExtent: const ScrollCacheExtent.pixels(450.0),
+                  slivers: [
+                    if (!hasFilter)
+                      SliverPadding(
+                        padding: EdgeInsets.symmetric(horizontal: hPad),
+                        sliver: SliverList.list(
+                          children: [
+                            Center(
+                              child: GestureDetector(
+                                onTap: () => showCustomizeFavoritesSheet(context),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(coverD < 140 ? 24 : 32),
+                                  child: SizedBox.square(
+                                    dimension: coverD,
+                                    child: Stack(fit: StackFit.expand, children: [
+                                      favTileCoverWidget(context, iconSize: coverD * 0.4),
+                                      Positioned(
+                                        right: 10,
+                                        bottom: 10,
+                                        child: CircleAvatar(
+                                          radius: 17,
+                                          backgroundColor: Colors.black.withValues(alpha: 0.55),
+                                          child: const Icon(Icons.palette_outlined, size: 17, color: Colors.white),
+                                        ),
+                                      ),
+                                    ]),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            Text(tr('Любимое'), textAlign: TextAlign.center, style: t.textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w800)),
+                            const SizedBox(height: 16),
+                          ],
+                        ),
+                      ),
+                    ..._listSlivers(sel, hPad),
+                  ],
+                ),
+              ),
+            ],
+          );
+          if (w >= 680) {
+            return Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 680), child: content),
+            );
+          }
+          return content;
+        },
+      ),
+    );
+  }
+
+  List<Widget> _listSlivers(TrackSelection sel, double hPad) {
+    if (!_loaded) return const [];
+    final list = _favs;
+    if (list.isEmpty) {
+      return [
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 32),
+          sliver: SliverToBoxAdapter(child: _Empty(tr('Жми ♥ в плеере — трек появится здесь.'))),
+        ),
+      ];
+    }
+    final q = _query.trim().toLowerCase();
+    final pairs = <(int, Track)>[
+      for (var i = 0; i < list.length; i++)
+        if (q.isEmpty || _trackMatchesQueryLower(list[i], q)) (i, list[i]),
+    ];
+    if (pairs.isEmpty) {
+      return [
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 32),
+          sliver: SliverToBoxAdapter(child: _Empty(tr('Ничего не найдено'))),
+        ),
+      ];
+    }
+    final filtered = [for (final pair in pairs) pair.$2];
+    final btnStyle = _roundBtnFor(context);
+    return [
+      SliverPadding(
+        padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 12),
+        sliver: SliverToBoxAdapter(
+          child: _ListHeader(
+            title: tr('Любимое'),
+            count: pairs.length,
+            actions: [
+              _BatchOfflineButton(
+                targetId: favTileId,
+                label: tr('Любимое'),
+                tracks: list,
+                style: btnStyle,
+              ),
+              IconButton.filledTonal(style: btnStyle, tooltip: tr('Слушать'), onPressed: () => audio.playList(list, pairs.first.$1, shuffle: false), icon: const Icon(Icons.play_arrow_rounded)),
+              IconButton.filled(style: btnStyle, tooltip: tr('Перемешать'), onPressed: () => audio.playList(list, 0, shuffle: true), icon: const Icon(Icons.shuffle_rounded)),
+            ],
+          ),
+        ),
+      ),
+      SliverPadding(
+        padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 32),
+        sliver: TrackGroup(
+          sliver: true,
+          tracks: filtered,
+          selection: sel,
+          onPlay: (fi) => audio.playList(list, pairs[fi].$1),
+          removeLabel: tr('Убрать из любимого'),
+          onRemove: (fi) async {
+            final target = list[pairs[fi].$1];
+            if (!await showPolyConfirmDialog(
+              context,
+              title: tr('Удалить трек?'),
+              message: tr('Убрать «{t}» из любимого?').replaceAll('{t}', target.title),
+            )) {
+              return;
+            }
+            await toggleTrackFavoriteWithWave(target);
+            favoritesVersion.value++;
+          },
+          onReorder: q.isNotEmpty
+              ? null
+              : (newList) async {
+                  await reorderFavorites(tracks: newList);
+                  favoritesVersion.value++;
+                },
+        ),
+      ),
+    ];
+  }
+}
+
+/// Latest playlists snapshot for synchronous access (e.g. «select all»).
+List<PlaylistInfo>? playlistsSync;
+
+/// Playlist tiles: hold one to drag it around like an app icon; pinned tiles stay put,
+/// the others move to the front when they get a new track.
+Widget playlistCoverWidget(BuildContext context, PlaylistInfo p, {double? emptyIconSize}) {
+  final custom = TileOrder.instance.playlistCover(p.id);
+  if (custom != null && custom.isNotEmpty) {
+    return artImage(custom);
+  }
+  final arts = <String>[];
+  for (final t in p.tracks) {
+    final a = t.artwork;
+    if (a != null && a.isNotEmpty && !arts.contains(a)) {
+      arts.add(a);
+      if (arts.length == 4) break;
+    }
+  }
+  if (arts.length >= 4) {
+    return Column(
+      children: [
+        Expanded(
+          child: Row(
+            children: [
+              Expanded(child: SizedBox.expand(child: artImage(arts[0]))),
+              Expanded(child: SizedBox.expand(child: artImage(arts[1]))),
+            ],
+          ),
+        ),
+        Expanded(
+          child: Row(
+            children: [
+              Expanded(child: SizedBox.expand(child: artImage(arts[2]))),
+              Expanded(child: SizedBox.expand(child: artImage(arts[3]))),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+  if (arts.isNotEmpty) {
+    return artImage(arts.first);
+  }
+  final cs = Theme.of(context).colorScheme;
+  final sz = emptyIconSize ?? (MediaQuery.sizeOf(context).width < 320 ? 36.0 : 48.0);
+  return ColoredBox(
+    color: cs.primaryContainer,
+    child: Center(
+      child: Icon(Icons.queue_music_rounded, size: sz, color: cs.onPrimaryContainer),
+    ),
+  );
+}
+
+class _PlaylistGrid extends StatefulWidget {
+  const _PlaylistGrid({this.query = '', this.hPad = 16, this.bottomPad = 24});
+  final String query;
+  final double hPad;
+  final double bottomPad;
+  @override
+  State<_PlaylistGrid> createState() => _PlaylistGridState();
+}
+
+class _PlaylistGridState extends State<_PlaylistGrid> {
+  static Map<String, PlaylistInfo> _cachedLists = {};
+  static List<Track> _cachedFav = const [];
+  static List<String> _cachedIds = const [];
+  static Set<String> _cachedDownloaded = const {};
+
+  final _order = TileOrder.instance;
+  Map<String, PlaylistInfo> _lists = _cachedLists;
+  List<Track> _fav = _cachedFav;
+  List<String> _ids = _cachedIds;
+  Set<String> _downloaded = _cachedDownloaded;
+  String? _dragging;
+  Timer? _loadDebounce;
+  Timer? _dlDebounce;
+  bool _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    playlistsVersion.addListener(_scheduleLoad);
+    favoritesVersion.addListener(_scheduleLoad);
+    downloadsVersion.addListener(_scheduleRefreshDownloads);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _loadDebounce?.cancel();
+    _dlDebounce?.cancel();
+    playlistsVersion.removeListener(_scheduleLoad);
+    favoritesVersion.removeListener(_scheduleLoad);
+    downloadsVersion.removeListener(_scheduleRefreshDownloads);
+    super.dispose();
+  }
+
+  void _scheduleLoad() {
+    _loadDebounce?.cancel();
+    _loadDebounce = Timer(const Duration(milliseconds: 90), _load);
+  }
+
+  void _scheduleRefreshDownloads() {
+    _dlDebounce?.cancel();
+    _dlDebounce = Timer(const Duration(milliseconds: 140), _refreshDownloads);
+  }
+
+  Future<void> _load() async {
+    if (_loading) return;
+    _loading = true;
+    try {
+      await _order.load();
+      final r = await Future.wait([playlists(), favorites()]);
+      final lists = r[0] as List<PlaylistInfo>, fav = r[1] as List<Track>;
+      final counts = <String, int>{
+        favTileId: fav.length,
+        for (final p in lists) p.id: p.tracks.length,
+      };
+      final nextLists = {for (final p in lists) p.id: p};
+      final nextIds = _dragging == null ? List.of(_order.arrange(counts)) : _ids;
+      _cachedLists = nextLists;
+      _cachedFav = fav;
+      if (_dragging == null) _cachedIds = nextIds;
+      if (!mounted) return;
+      setState(() {
+        _lists = nextLists;
+        _fav = fav;
+        if (_dragging == null) _ids = nextIds;
+      });
+      _scheduleRefreshDownloads();
+    } finally {
+      _loading = false;
+    }
+  }
+
+  Future<bool> _allDownloaded(List<Track> tracks) => OfflineManager.instance.areAllDownloaded(tracks);
+
+  Future<void> _refreshDownloads() async {
+    final next = <String>{};
+    if (await _allDownloaded(_fav)) next.add(favTileId);
+    for (final p in _lists.values) {
+      if (await _allDownloaded(p.tracks)) next.add(p.id);
+    }
+    _cachedDownloaded = next;
+    if (!mounted) return;
+    if (next.length != _downloaded.length || !next.containsAll(_downloaded) || !_downloaded.containsAll(next)) {
+      setState(() => _downloaded = next);
+    }
+  }
+
+  bool _matches(String id, String qLower) {
+    if (qLower.isEmpty) return true;
+    if (id == favTileId) {
+      if (tr('Любимое').toLowerCase().contains(qLower) ||
+          'любимое'.contains(qLower) ||
+          'favorites'.contains(qLower)) {
+        return true;
+      }
+      return _fav.any((t) => _trackMatchesQueryLower(t, qLower));
+    }
+    final p = _lists[id];
+    if (p == null) return false;
+    if (p.name.toLowerCase().contains(qLower)) return true;
+    return p.tracks.any((t) => _trackMatchesQueryLower(t, qLower));
+  }
+
+  void _openTile(BuildContext context, String id) {
+    if (id == favTileId) {
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => const FavoritesPage()));
+      return;
+    }
+    if (_lists.containsKey(id)) {
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) => PlaylistPage(id: id)));
+    }
+  }
+
+  Future<void> _showTileMenu(BuildContext context, String id) async {
+    tick();
+    final isFav = id == favTileId;
+    final p = isFav ? null : _lists[id];
+    if (!isFav && p == null) return;
+    final tracks = isFav ? _fav : p!.tracks;
+    final pinned = _order.isPinned(id);
+    final title = isFav ? tr('Любимое') : p!.name;
+    final sub = isFav
+        ? '${tr('Любимое')} · ${tracksWord(_fav.length)}'
+        : '${tr('Плейлист')} · ${tracksWord(p!.tracks.length)}';
+    final messenger = ScaffoldMessenger.of(context);
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      constraints: const BoxConstraints(maxWidth: 520),
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        return SafeArea(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                  child: Row(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: SizedBox.square(
+                          dimension: 48,
+                          child: isFav
+                              ? favTileCoverWidget(ctx, iconSize: 22)
+                              : playlistCoverWidget(ctx, p!, emptyIconSize: 22),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800)),
+                            Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant)),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (tracks.isNotEmpty) ...[
+                  ListTile(
+                    tileColor: Colors.transparent,
+                    leading: const Icon(Icons.play_arrow_rounded),
+                    title: Text(tr('Слушать'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      audio.playList(tracks, 0, shuffle: false);
+                    },
+                  ),
+                  ListTile(
+                    tileColor: Colors.transparent,
+                    leading: const Icon(Icons.shuffle_rounded),
+                    title: Text(tr('Перемешать'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      audio.playList(tracks, 0, shuffle: true);
+                    },
+                  ),
+                ],
+                if (isFav)
+                  ListTile(
+                    tileColor: Colors.transparent,
+                    leading: const Icon(Icons.palette_outlined),
+                    title: Text(tr('Оформление плитки'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      showCustomizeFavoritesSheet(context);
+                    },
+                  )
+                else
+                  ListTile(
+                    tileColor: Colors.transparent,
+                    leading: const Icon(Icons.photo_camera_outlined),
+                    title: Text(tr('Сменить обложку'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      showCustomizePlaylistCoverSheet(context, p!);
+                    },
+                  ),
+                ListTile(
+                  tileColor: Colors.transparent,
+                  leading: Icon(pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined, color: pinned ? cs.primary : null),
+                  title: Text(pinned ? tr('Открепить') : tr('Закрепить'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    await _order.togglePin(id);
+                    playlistsVersion.value++;
+                    messenger.showSnackBar(
+                      SnackBar(content: Text(_order.isPinned(id) ? tr('Плитка закреплена на своём месте') : tr('Плитка откреплена'))),
+                    );
+                  },
+                ),
+                if (!isFav) ...[
+                  ListTile(
+                    tileColor: Colors.transparent,
+                    leading: const Icon(Icons.share_rounded),
+                    title: Text(tr('Поделиться'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () {
+                      Navigator.pop(ctx);
+                      sharePlaylist(context, p!);
+                    },
+                  ),
+                ],
+                if (!kIsWeb && tracks.any((t) => t.source != 'local'))
+                  Builder(builder: (_) {
+                    final activeBatch = OfflineManager.instance.batch.value;
+                    final downloadingThis = activeBatch != null && activeBatch.targetId == id;
+                    final allDownloaded = _downloaded.contains(id);
+                    if (downloadingThis) {
+                      return ListTile(
+                        tileColor: Colors.transparent,
+                        leading: const Icon(Icons.close_rounded),
+                        title: Text(
+                          '${tr('Отменить загрузку')} (${activeBatch.done + activeBatch.failed}/${activeBatch.total})',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        onTap: () {
+                          Navigator.pop(ctx);
+                          OfflineManager.instance.cancelBatch();
+                        },
+                      );
+                    }
+                    if (allDownloaded) {
+                      return ListTile(
+                        tileColor: Colors.transparent,
+                        leading: Icon(Icons.download_done_rounded, color: cs.primary),
+                        title: Text(tr('Удалить из офлайна'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                        onTap: () async {
+                          Navigator.pop(ctx);
+                          if (!context.mounted) return;
+                          if (!await showPolyConfirmDialog(
+                            context,
+                            title: tr('Удалить загрузки?'),
+                            message: tr('Треки из «{n}» останутся в медиатеке, но без интернета играть не будут.').replaceAll('{n}', title),
+                          )) {
+                            return;
+                          }
+                          await OfflineManager.instance.removeDownloads(tracks);
+                        },
+                      );
+                    }
+                    return ListTile(
+                      tileColor: Colors.transparent,
+                      leading: const Icon(Icons.download_rounded),
+                      title: Text(isFav ? tr('Скачать всё любимое') : tr('Скачать весь плейлист'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        OfflineManager.instance.downloadBatch(
+                          context,
+                          targetId: id,
+                          label: title,
+                          tracks: tracks,
+                        );
+                      },
+                    );
+                  }),
+                if (!isFav)
+                  ListTile(
+                    tileColor: Colors.transparent,
+                    leading: Icon(Icons.delete_outline_rounded, color: cs.error),
+                    title: Text(tr('Удалить плейлист'), maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(color: cs.error)),
+                    onTap: () async {
+                      Navigator.pop(ctx);
+                      if (!context.mounted) return;
+                      if (!await showPolyConfirmDialog(
+                        context,
+                        title: tr('Удалить «{n}»?').replaceAll('{n}', p!.name),
+                        message: tr('Плейлист будет удалён безвозвратно.'),
+                      )) {
+                        return;
+                      }
+                      await deletePlaylist(id: p.id);
+                      await _order.removeTile(p.id);
+                      playlistsVersion.value++;
+                    },
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _tile(BuildContext context, String id) {
+    final pinned = _order.isPinned(id);
+    final downloaded = _downloaded.contains(id);
+    if (id == favTileId) {
+      return _Card(
+        title: tr('Любимое'),
+        sub: tracksWord(_fav.length),
+        customCover: favTileCoverWidget(context),
+        liked: true,
+        pinned: pinned,
+        downloaded: downloaded,
+        onTap: () => _openTile(context, id),
+      );
+    }
+    final p = _lists[id]!;
+    return _Card(
+      title: p.name,
+      sub: tracksWord(p.tracks.length),
+      customCover: playlistCoverWidget(context, p),
+      pinned: pinned,
+      downloaded: downloaded,
+      onTap: () => _openTile(context, id),
+    );
+  }
+
+  Widget _listRow(BuildContext context, String id, {int? reorderIndex, required bool compact}) {
+    final pinned = _order.isPinned(id);
+    final downloaded = _downloaded.contains(id);
+    if (id == favTileId) {
+      return _LibraryListRow(
+        key: ValueKey('row_$id'),
+        title: tr('Любимое'),
+        subtitle: '${tr('Любимое')} · ${tracksWord(_fav.length)}',
+        cover: favTileCoverWidget(context, iconSize: 26),
+        pinned: pinned,
+        downloaded: downloaded,
+        compact: compact,
+        reorderIndex: reorderIndex,
+        onTap: () => _openTile(context, id),
+        onMenu: () => _showTileMenu(context, id),
+      );
+    }
+    final p = _lists[id]!;
+    return _LibraryListRow(
+      key: ValueKey('row_$id'),
+      title: p.name,
+      subtitle: '${tr('Плейлист')} · ${tracksWord(p.tracks.length)}',
+      cover: playlistCoverWidget(context, p, emptyIconSize: 26),
+      pinned: pinned,
+      downloaded: downloaded,
+      compact: compact,
+      reorderIndex: reorderIndex,
+      onTap: () => _openTile(context, id),
+      onMenu: () => _showTileMenu(context, id),
+    );
+  }
+
+  Widget _draggable(BuildContext context, String id, Size size) {
+    final tile = _tile(context, id);
+    return DragTarget<String>(
+      onWillAcceptWithDetails: (d) {
+        if (d.data != id) {
+          HapticFeedback.selectionClick();
+          setState(() {
+            _order.move(d.data, id);
+            _ids = List.of(_order.order);
+          });
+        }
+        return true;
+      },
+      builder: (context, _, _) => LongPressDraggable<String>(
+        data: id,
+        onDragStarted: () {
+          HapticFeedback.mediumImpact();
+          setState(() => _dragging = id);
+        },
+        onDragEnd: (_) {
+          setState(() => _dragging = null);
+          _order.save();
+          _load();
+        },
+        feedback: SizedBox.fromSize(
+          size: size,
+          child: Material(color: Colors.transparent, child: Transform.scale(scale: 1.06, child: tile)),
+        ),
+        childWhenDragging: Opacity(opacity: .25, child: tile),
+        child: tile,
+      ),
+    );
+  }
+
+  void _onReorderList(List<String> visibleIds, int oldIndex, int newIndex) {
+    if (oldIndex == newIndex ||
+        oldIndex < 0 ||
+        newIndex < 0 ||
+        oldIndex >= visibleIds.length ||
+        newIndex >= visibleIds.length) {
+      return;
+    }
+    HapticFeedback.selectionClick();
+    final movedId = visibleIds[oldIndex];
+    final targetId = visibleIds[newIndex];
+    setState(() {
+      final from = _order.order.indexOf(movedId);
+      final to = _order.order.indexOf(targetId);
+      if (from >= 0 && to >= 0 && from != to) {
+        _order.order
+          ..removeAt(from)
+          ..insert(to, movedId);
+        _ids = List.of(_order.order);
+      }
+    });
+    _order.save();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final q = widget.query.trim().toLowerCase();
+    final visibleIds = [
+      for (final id in _ids)
+        if ((id == favTileId || _lists.containsKey(id)) && _matches(id, q)) id,
+    ];
+    if (q.isNotEmpty && visibleIds.isEmpty) {
+      return SliverPadding(
+        padding: EdgeInsets.fromLTRB(widget.hPad, 0, widget.hPad, widget.bottomPad),
+        sliver: SliverToBoxAdapter(child: _Empty(tr('Ничего не найдено'))),
+      );
+    }
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(widget.hPad, 0, widget.hPad, widget.bottomPad),
+      sliver: SliverLayoutBuilder(builder: (context, constraints) {
+        final maxW = constraints.crossAxisExtent;
+        if (_order.isListView) {
+          final compact = maxW < 330;
+          final cs = Theme.of(context).colorScheme;
+          if (q.isEmpty) {
+            return SliverMainAxisGroup(
+              slivers: [
+                SliverReorderableList(
+                  itemCount: visibleIds.length,
+                  onReorderItem: (oldIdx, newIdx) => _onReorderList(visibleIds, oldIdx, newIdx),
+                  proxyDecorator: (child, _, animation) => AnimatedBuilder(
+                    animation: animation,
+                    builder: (context, child) => Material(
+                      elevation: 6 * animation.value,
+                      color: cs.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(16),
+                      clipBehavior: Clip.antiAlias,
+                      child: child,
+                    ),
+                    child: child,
+                  ),
+                  itemBuilder: (context, idx) => _listRow(
+                    context,
+                    visibleIds[idx],
+                    reorderIndex: visibleIds.length > 1 ? idx : null,
+                    compact: compact,
+                  ),
+                ),
+                SliverToBoxAdapter(
+                  child: _NewPlaylistListRow(compact: compact, onTap: () => newPlaylistDialog(context)),
+                ),
+              ],
+            );
+          }
+          return SliverList.builder(
+            itemCount: visibleIds.length,
+            addAutomaticKeepAlives: false,
+            itemBuilder: (context, idx) => _listRow(context, visibleIds[idx], compact: compact),
+          );
+        }
+        final isShort = MediaQuery.sizeOf(context).height < 460;
+        final cols = isShort
+            ? (maxW >= 640 ? 4 : (maxW >= 360 ? 3 : 2))
+            : (maxW >= 700 ? 4 : (maxW >= 480 ? 3 : 2));
+        final crossGap = maxW < 310 ? 8.0 : (isShort && cols >= 3 && maxW < 440 ? 10.0 : 12.0);
+        final mainGap = isShort ? 10.0 : 14.0;
+        final w = math.max(96.0, (maxW - crossGap * (cols - 1)) / cols);
+        final textH = 8.0 + MediaQuery.textScalerOf(context).scale(42.0);
+        final tileH = w + math.max(w * (1 / .78 - 1), textH);
+        final size = Size(w, tileH);
+        final itemCount = visibleIds.length + (q.isEmpty ? 1 : 0);
+        return SliverGrid(
+          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: cols,
+            mainAxisSpacing: mainGap,
+            crossAxisSpacing: crossGap,
+            mainAxisExtent: tileH,
+          ),
+          delegate: SliverChildBuilderDelegate(
+            (context, idx) {
+              if (idx >= visibleIds.length) {
+                return _Card(
+                  title: tr('Новый плейлист'),
+                  sub: '',
+                  icon: Icons.add_rounded,
+                  dashed: true,
+                  onTap: () => newPlaylistDialog(context),
+                );
+              }
+              final id = visibleIds[idx];
+              return KeyedSubtree(
+                key: ValueKey(id),
+                child: q.isEmpty ? _draggable(context, id, size) : _tile(context, id),
+              );
+            },
+            childCount: itemCount,
+            addAutomaticKeepAlives: false,
+          ),
+        );
+      }),
+    );
+  }
+}
+
+class _LibraryListRow extends StatelessWidget {
+  const _LibraryListRow({
+    super.key,
+    required this.title,
+    required this.subtitle,
+    required this.cover,
+    required this.pinned,
+    required this.downloaded,
+    required this.compact,
+    this.reorderIndex,
+    required this.onTap,
+    required this.onMenu,
+  });
+
+  final String title;
+  final String subtitle;
+  final Widget cover;
+  final bool pinned;
+  final bool downloaded;
+  final bool compact;
+  final int? reorderIndex;
+  final VoidCallback onTap;
+  final VoidCallback onMenu;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        onLongPress: onMenu,
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: compact ? 2 : 4, vertical: 6),
+          child: Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: SizedBox.square(
+                  dimension: 56,
+                  child: cover,
+                ),
+              ),
+              SizedBox(width: compact ? 10 : 12),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: compact ? 14.5 : 15.5,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      children: [
+                        if (pinned) ...[
+                          Icon(Icons.push_pin_rounded, size: 13, color: cs.primary),
+                          const SizedBox(width: 4),
+                        ],
+                        if (downloaded) ...[
+                          Icon(Icons.download_done_rounded, size: 13, color: cs.primary),
+                          const SizedBox(width: 4),
+                        ],
+                        Expanded(
+                          child: Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: compact ? 12.0 : 12.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                style: IconButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  minimumSize: Size.square(compact ? 32 : 36),
+                  fixedSize: Size.square(compact ? 32 : 36),
+                  padding: EdgeInsets.zero,
+                  iconSize: compact ? 18 : 20,
+                ),
+                tooltip: tr('Ещё'),
+                onPressed: onMenu,
+                icon: Icon(Icons.more_vert_rounded, color: cs.onSurfaceVariant),
+              ),
+              if (reorderIndex != null)
+                ReorderableDragStartListener(
+                  index: reorderIndex!,
+                  child: Tooltip(
+                    message: tr('Переместить'),
+                    child: SizedBox(
+                      width: compact ? 28 : 34,
+                      height: 44,
+                      child: Center(
+                        child: Icon(Icons.drag_handle_rounded, size: compact ? 18 : 20, color: cs.onSurfaceVariant),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _NewPlaylistListRow extends StatelessWidget {
+  const _NewPlaylistListRow({required this.compact, required this.onTap});
+  final bool compact;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: compact ? 2 : 4, vertical: 6),
+          child: Row(
+            children: [
+              Container(
+                width: 56,
+                height: 56,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: cs.outlineVariant, width: 1.5),
+                ),
+                child: Icon(Icons.add_rounded, size: 26, color: cs.onSurfaceVariant),
+              ),
+              SizedBox(width: compact ? 10 : 12),
+              Expanded(
+                child: Text(
+                  tr('Новый плейлист'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: compact ? 14.5 : 15.5,
+                    fontWeight: FontWeight.w700,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 📌 in a playlist's top bar: keep the tile where it is.
+class PinButton extends StatefulWidget {
+  const PinButton({super.key, required this.id, this.style});
+  final String id;
+  final ButtonStyle? style;
+  @override
+  State<PinButton> createState() => _PinButtonState();
+}
+
+class _PinButtonState extends State<PinButton> {
+  @override
+  void initState() {
+    super.initState();
+    TileOrder.instance.load().then((_) => mounted ? setState(() {}) : null);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final on = TileOrder.instance.isPinned(widget.id);
+    return IconButton(
+      style: widget.style,
+      tooltip: on ? tr('Открепить') : tr('Закрепить'),
+      isSelected: on,
+      icon: const Icon(Icons.push_pin_outlined),
+      selectedIcon: const Icon(Icons.push_pin_rounded),
+      onPressed: () async {
+        final m = ScaffoldMessenger.of(context);
+        await TileOrder.instance.togglePin(widget.id);
+        if (!mounted) return;
+        setState(() {});
+        playlistsVersion.value++;
+        m.showSnackBar(SnackBar(
+          content: Text(TileOrder.instance.isPinned(widget.id) ? tr('Плитка закреплена на своём месте') : tr('Плитка откреплена')),
+        ));
+      },
+    );
+  }
+}
+
+class _Card extends StatelessWidget {
+  const _Card({required this.title, required this.sub, this.customCover, this.icon, this.dashed = false, this.liked = false, this.pinned = false, this.downloaded = false, required this.onTap});
+  final String title, sub;
+  final Widget? customCover;
+  final IconData? icon;
+  final bool dashed, liked, pinned, downloaded;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return InkWell(
+      borderRadius: BorderRadius.circular(28),
+      onTap: onTap,
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        AspectRatio(
+          aspectRatio: 1,
+          child: Container(
+            clipBehavior: Clip.antiAlias,
+            decoration: BoxDecoration(
+              color: dashed ? Colors.transparent : liked ? cs.tertiaryContainer : cs.primaryContainer,
+              borderRadius: BorderRadius.circular(28),
+              border: dashed ? Border.all(color: cs.outlineVariant, width: 1.5) : null,
+            ),
+            child: Stack(fit: StackFit.expand, children: [
+              if (customCover != null)
+                customCover!
+              else
+                Icon(icon ?? Icons.queue_music_rounded, size: MediaQuery.sizeOf(context).width < 320 ? 36 : 48, color: dashed ? cs.outline : liked ? cs.onTertiaryContainer : cs.onPrimaryContainer),
+              if (pinned)
+                Positioned(
+                  top: 8,
+                  right: 8,
+                  child: CircleAvatar(radius: 14, backgroundColor: cs.surface.withValues(alpha: .85), child: Icon(Icons.push_pin_rounded, size: 16, color: cs.primary)),
+                ),
+              if (downloaded)
+                Positioned(
+                  bottom: 8,
+                  right: 8,
+                  child: CircleAvatar(radius: 13, backgroundColor: cs.surface.withValues(alpha: .88), child: Icon(Icons.download_done_rounded, size: 15, color: cs.primary)),
+                ),
+            ]),
+          ),
+        ),
+        const SizedBox(height: 8),
+        Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.w700, color: dashed ? cs.onSurfaceVariant : cs.onSurface)),
+        if (sub.isNotEmpty) Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant)),
+      ]),
+    );
+  }
+}
+
+class PlaylistPage extends StatefulWidget {
+  const PlaylistPage({super.key, required this.id});
+  final String id;
+  @override
+  State<PlaylistPage> createState() => _PlaylistPageState();
+}
+
+class _PlaylistPageState extends State<PlaylistPage> {
+  bool _searching = false;
+  String _query = '';
+  final _searchCtrl = TextEditingController();
+  final _searchFocus = FocusNode();
+  List<PlaylistInfo> _playlists = playlistsSync ?? const [];
+  bool _loaded = playlistsSync != null;
+  Timer? _debounce;
+  bool _loading = false;
+
+  void _onPlaylistsChanged() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 90), _loadPlaylists);
+  }
+
+  Future<void> _loadPlaylists() async {
+    if (_loading) return;
+    _loading = true;
+    try {
+      final list = await playlists();
+      playlistsSync = list;
+      if (mounted) {
+        setState(() {
+          _playlists = list;
+          _loaded = true;
+        });
+      }
+    } catch (_) {
+      if (mounted && !_loaded) setState(() => _loaded = true);
+    } finally {
+      _loading = false;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    playlistsVersion.addListener(_onPlaylistsChanged);
+    _loadPlaylists();
+    if (TileOrder.instance.order.isEmpty) {
+      TileOrder.instance.load().then((_) {
+        if (mounted) setState(() {});
+      }).catchError((_) {});
+    }
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    playlistsVersion.removeListener(_onPlaylistsChanged);
+    _searchCtrl.dispose();
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
+  List<Track> _visibleTracks() {
+    final p = (playlistsSync ?? const <PlaylistInfo>[]).where((x) => x.id == widget.id).firstOrNull;
+    final all = p?.tracks ?? const <Track>[];
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return all;
+    return [for (final t in all) if (_trackMatchesQueryLower(t, q)) t];
+  }
+
+  void _toggleSearch() {
+    tick();
+    setState(() {
+      _searching = !_searching;
+      if (!_searching) {
+        _query = '';
+        _searchCtrl.clear();
+      }
+    });
+    if (_searching) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _searchFocus.requestFocus();
+      });
+    } else {
+      _searchFocus.unfocus();
+    }
+  }
+
+  void _closeSearch() {
+    if (!_searching && _query.isEmpty) return;
+    setState(() {
+      _searching = false;
+      _query = '';
+      _searchCtrl.clear();
+    });
+    _searchFocus.unfocus();
+  }
+
+  @override
+  Widget build(BuildContext context) => WithSelection(builder: _page, allTracks: _visibleTracks, floating: false);
+
+  Widget _page(BuildContext context, TrackSelection sel) {
+    final t = Theme.of(context);
+    final p = _playlists.where((x) => x.id == widget.id).firstOrNull;
+    final mq = MediaQuery.of(context);
+    final w = mq.size.width;
+    final h = mq.size.height;
+    final coverD = h < 500 ? 112.0 : (h < 640 || w < 340 ? 152.0 : 200.0);
+    final hPad = w < 340 ? 12.0 : 16.0;
+    final compactBtns = w < 380;
+    final appBarBtnStyle = w < 360 ? IconButton.styleFrom(visualDensity: VisualDensity.compact, tapTargetSize: MaterialTapTargetSize.shrinkWrap) : null;
+    final q = _query.trim().toLowerCase();
+    final hasFilter = _searching && q.isNotEmpty;
+    final fullTracks = p?.tracks ?? const <Track>[];
+    final pairs = <(int, Track)>[
+      for (var i = 0; i < fullTracks.length; i++)
+        if (q.isEmpty || _trackMatchesQueryLower(fullTracks[i], q)) (i, fullTracks[i]),
+    ];
+    final filteredTracks = [for (final pair in pairs) pair.$2];
+
+    final customCover = p == null ? null : TileOrder.instance.playlistCover(p.id);
+    final coverUrl = customCover ?? (fullTracks.isEmpty ? null : fullTracks.first.artwork);
+
+    final scrollBody = CustomScrollView(scrollCacheExtent: const ScrollCacheExtent.pixels(450.0), slivers: [
+      if (!hasFilter)
+        SliverPadding(
+          padding: EdgeInsets.symmetric(horizontal: hPad),
+          sliver: SliverList.list(children: [
+            Center(
+              child: GestureDetector(
+                onTap: p == null ? null : () => showCustomizePlaylistCoverSheet(context, p),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(coverD < 140 ? 24 : 32),
+                  child: SizedBox.square(
+                    dimension: coverD,
+                    child: Stack(fit: StackFit.expand, children: [
+                      if (p == null || coverUrl == null)
+                        ColoredBox(color: t.colorScheme.primaryContainer, child: Icon(Icons.queue_music_rounded, size: coverD * 0.36))
+                      else
+                        artImage(coverUrl),
+                      if (p != null)
+                        Positioned(
+                          right: 10,
+                          bottom: 10,
+                          child: CircleAvatar(
+                            radius: 17,
+                            backgroundColor: Colors.black.withValues(alpha: 0.55),
+                            child: const Icon(Icons.photo_camera_outlined, size: 17, color: Colors.white),
+                          ),
+                        ),
+                    ]),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            if (p != null) ...[
+              Text(p.name, textAlign: TextAlign.center, style: t.textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.w800)),
+              Text(tracksWord(fullTracks.length), textAlign: TextAlign.center, style: TextStyle(color: t.colorScheme.onSurfaceVariant)),
+              const SizedBox(height: 16),
+              if (fullTracks.isNotEmpty)
+                Row(children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        minimumSize: Size.fromHeight(compactBtns ? 46 : 52),
+                        padding: EdgeInsets.symmetric(horizontal: compactBtns ? 10 : 18),
+                      ),
+                      onPressed: () => audio.playList(fullTracks, 0, shuffle: false),
+                      icon: const Icon(Icons.play_arrow_rounded),
+                      label: Text(tr('Слушать'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      style: FilledButton.styleFrom(
+                        minimumSize: Size.fromHeight(compactBtns ? 46 : 52),
+                        padding: EdgeInsets.symmetric(horizontal: compactBtns ? 10 : 18),
+                      ),
+                      onPressed: () => audio.playList(fullTracks, 0, shuffle: true),
+                      icon: const Icon(Icons.shuffle_rounded),
+                      label: Text(tr('Перемешать'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
+                  if (!kIsWeb && fullTracks.any((x) => x.source != 'local')) ...[
+                    const SizedBox(width: 8),
+                    _BatchOfflineButton(
+                      targetId: p.id,
+                      label: p.name,
+                      tracks: fullTracks,
+                      style: IconButton.styleFrom(
+                        minimumSize: Size.square(compactBtns ? 46 : 52),
+                        fixedSize: Size.square(compactBtns ? 46 : 52),
+                      ),
+                    ),
+                  ],
+                ]),
+              const SizedBox(height: 16),
+            ],
+          ]),
+        ),
+      if (p != null)
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(hPad, hasFilter ? 4 : 0, hPad, 32),
+          sliver: fullTracks.isEmpty
+              ? SliverToBoxAdapter(child: _Empty(tr('Пусто. Добавляй треки через ⋮ → «В плейлист…»')))
+              : (pairs.isEmpty
+                  ? SliverToBoxAdapter(child: _Empty(tr('Ничего не найдено')))
+                  : TrackGroup(
+                      sliver: true,
+                      tracks: filteredTracks,
+                      selection: sel,
+                      onPlay: (fi) => audio.playList(fullTracks, pairs[fi].$1),
+                      onRemove: (fi) async {
+                        final target = fullTracks[pairs[fi].$1];
+                        if (!await showPolyConfirmDialog(
+                          context,
+                          title: tr('Удалить трек?'),
+                          message: tr('Убрать «{t}» из плейлиста?').replaceAll('{t}', target.title),
+                        )) {
+                          return;
+                        }
+                        await removeFromPlaylist(id: widget.id, source: target.source, trackId: target.id);
+                        playlistsVersion.value++;
+                      },
+                      onReorder: q.isNotEmpty
+                          ? null
+                          : (newList) async {
+                              await reorderPlaylistTracks(id: widget.id, tracks: newList);
+                              playlistsVersion.value++;
+                            },
+                    )),
+        ),
+    ]);
+
+    final pageBody = Column(
+      children: [
+        if (_searching)
+          Padding(
+            padding: EdgeInsets.fromLTRB(hPad, 4, hPad, 8),
+            child: _InlineM3SearchBar(
+              controller: _searchCtrl,
+              focusNode: _searchFocus,
+              hint: tr('Поиск в плейлисте…'),
+              compact: h < 460,
+              onChanged: (v) => setState(() => _query = v),
+              onClose: _closeSearch,
+            ),
+          ),
+        Expanded(child: scrollBody),
+      ],
+    );
+
+    return Scaffold(
+      bottomNavigationBar: sel.active
+          ? SelectionBar(
+              selection: sel,
+              onRemove: (ts) async {
+                for (final x in ts) {
+                  await removeFromPlaylist(id: widget.id, source: x.source, trackId: x.id);
+                }
+                playlistsVersion.value++;
+              },
+            )
+          : const SafeArea(top: false, child: Column(mainAxisSize: MainAxisSize.min, children: [MiniPlayer()])),
+      appBar: AppBar(
+        actions: [
+          if (p != null)
+            IconButton(
+              style: appBarBtnStyle,
+              isSelected: _searching,
+              tooltip: tr('Поиск в плейлисте'),
+              icon: const Icon(Icons.search_rounded),
+              onPressed: _toggleSearch,
+            ),
+          SelectAllButton(selection: sel),
+          if (p != null)
+            IconButton(
+              style: appBarBtnStyle,
+              tooltip: tr('Сменить обложку'),
+              icon: const Icon(Icons.photo_camera_outlined),
+              onPressed: () => showCustomizePlaylistCoverSheet(context, p),
+            ),
+          if (p != null) PinButton(id: p.id, style: appBarBtnStyle),
+          if (p != null)
+            IconButton(
+              style: appBarBtnStyle,
+              tooltip: tr('Поделиться'),
+              icon: const Icon(Icons.share_rounded),
+              onPressed: () => sharePlaylist(context, p),
+            ),
+          if (p != null)
+            IconButton(
+              style: appBarBtnStyle,
+              tooltip: tr('Удалить плейлист'),
+              icon: const Icon(Icons.delete_outline_rounded),
+              onPressed: () async {
+                if (!await showPolyConfirmDialog(
+                  context,
+                  title: tr('Удалить «{n}»?').replaceAll('{n}', p.name),
+                  message: tr('Плейлист будет удалён безвозвратно.'),
+                )) {
+                  return;
+                }
+                await deletePlaylist(id: widget.id);
+                await TileOrder.instance.removeTile(widget.id);
+                playlistsVersion.value++;
+                if (context.mounted) Navigator.pop(context);
+              },
+            ),
+        ],
+      ),
+      body: p == null
+          ? const SizedBox.shrink()
+          : (w >= 680
+              ? Align(alignment: Alignment.topCenter, child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 680), child: pageBody))
+              : pageBody),
+    );
+  }
+}
+
+class _Empty extends StatelessWidget {
+  const _Empty(this.text);
+  final String text;
+  @override
+  Widget build(BuildContext context) =>
+      Padding(padding: const EdgeInsets.all(24), child: Text(text, textAlign: TextAlign.center, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)));
+}
+
+Future<PlaylistInfo?> newPlaylistDialog(BuildContext context) async {
+  final c = TextEditingController();
+  final name = await showDialog<String>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      scrollable: true,
+      title: Text(tr('Новый плейлист')),
+      content: TextField(controller: c, autofocus: true, decoration: InputDecoration(hintText: tr('Название')), onSubmitted: (v) => Navigator.pop(ctx, v)),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx), child: Text(tr('Отмена'))),
+        FilledButton(onPressed: () => Navigator.pop(ctx, c.text), child: Text(tr('Создать'))),
+      ],
+    ),
+  );
+  if (name == null || name.trim().isEmpty) return null;
+  final p = await createPlaylist(name: name);
+  playlistsVersion.value++;
+  return p;
+}
+
+/// «В плейлист…»: pick one (or make a new one with the track in it).
+Future<void> addToPlaylistSheet(BuildContext context, Track t) => addManyToPlaylistSheet(context, [t]);
+
+/// «В плейлист…» for one or several tracks; true when they were added.
+Future<bool> addManyToPlaylistSheet(BuildContext context, List<Track> ts) async {
+  if (DesktopNavScope.peek(context) != null) {
+    return showDesktopAddToPlaylistDialog(context, ts);
+  }
+  final list = await playlists();
+  if (!context.mounted) return false;
+  var added = false;
+  Future<void> add(PlaylistInfo p) async {
+    await addTracksToPlaylist(id: p.id, tracks: ts);
+    added = true;
+    playlistsVersion.value++;
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(ts.length == 1
+            ? tr('Добавлено в «{n}»').replaceAll('{n}', p.name)
+            : tr('{k} → «{n}»').replaceAll('{k}', tracksWord(ts.length)).replaceAll('{n}', p.name)),
+      ));
+    }
+  }
+
+  final filterCtrl = TextEditingController();
+  var q = '';
+  await showModalBottomSheet(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    constraints: const BoxConstraints(maxWidth: 560),
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setSheet) {
+        final qq = q.trim().toLowerCase();
+        final shown = [
+          for (final p in list)
+            if (qq.isEmpty || p.name.toLowerCase().contains(qq)) p,
+        ];
+        return SafeArea(
+          child: Padding(
+            padding: EdgeInsets.only(bottom: MediaQuery.of(ctx).viewInsets.bottom),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.8),
+              child: ListView(shrinkWrap: true, padding: EdgeInsets.zero, children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                  child: Text(tr('В плейлист'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                ),
+                if (list.length >= 6)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: PlaylistSearchPill(
+                      controller: filterCtrl,
+                      hint: tr('Поиск по плейлистам'),
+                      autofocus: false,
+                      onChanged: (v) => setSheet(() => q = v),
+                    ),
+                  ),
+                ListTile(
+                  tileColor: Colors.transparent,
+                  leading: const SettingsIcon(Icons.add_rounded),
+                  title: Text(tr('Новый плейлист')),
+                  onTap: () async {
+                    Navigator.pop(ctx);
+                    final p = await newPlaylistDialog(context);
+                    if (p != null) await add(p);
+                  },
+                ),
+                for (final p in shown)
+                  ListTile(
+                    tileColor: Colors.transparent,
+                    leading: const SettingsIcon(Icons.queue_music_rounded),
+                    title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: Text(tracksWord(p.tracks.length), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    onTap: () async {
+                      Navigator.pop(ctx);
+                      await add(p);
+                    },
+                  ),
+              ]),
+            ),
+          ),
+        );
+      },
+    ),
+  );
+  filterCtrl.dispose();
+  return added;
+}
+
+/// Sleep timer sheet in Poly Music Material 3 Expressive style (PillSwitch + rounded card, zero rectangular chips).
+Future<void> sleepTimerSheet(BuildContext context) {
+  if (DesktopNavScope.peek(context) != null) {
+    return showDesktopSleepDialog(context);
+  }
+  return showModalBottomSheet(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      constraints: const BoxConstraints(maxWidth: 560),
+      builder: (ctx) {
+        var mode = audio.sleepAfterTracks != null ? 1 : 0;
+        return StatefulBuilder(
+          builder: (ctx, setSheet) {
+            final cs = Theme.of(ctx).colorScheme;
+            final at = audio.sleepAt;
+            final left = at?.difference(DateTime.now());
+            final active = at != null || audio.sleepAfterTracks != null;
+            String? activeSub;
+            if (audio.sleepAfterTracks != null) {
+              activeSub = tr('Пауза через {n} трек(а)').replaceAll('{n}', '${audio.sleepAfterTracks}');
+            } else if (left != null) {
+              activeSub = tr('Пауза через {n} мин').replaceAll('{n}', '${(left.inMinutes + 1).clamp(1, 999)}');
+            }
+
+            final timeRows = <(int, String)>[
+              (15, tr('15 минут')),
+              (30, tr('30 минут')),
+              (45, tr('45 минут')),
+              (60, tr('1 час')),
+              (90, tr('1,5 часа')),
+            ];
+            final trackRows = <(int, String)>[
+              (1, tr('После текущего трека')),
+              (3, tr('Через 3 трека')),
+              (5, tr('Через 5 треков')),
+            ];
+
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.88),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          const SettingsIcon(Icons.bedtime_rounded),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(tr('Таймер сна'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+                                if (activeSub != null)
+                                  Text(activeSub, style: TextStyle(fontSize: 13, color: cs.primary, fontWeight: FontWeight.w600)),
+                              ],
+                            ),
+                          ),
+                          if (active)
+                            FilledButton.tonal(
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                shape: const StadiumBorder(),
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                              ),
+                              onPressed: () {
+                                tick();
+                                audio.setSleepTimer(null);
+                                audio.setSleepAfterTracks(null);
+                                Navigator.pop(ctx);
+                              },
+                              child: Text(tr('Сбросить')),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      PillSwitch(
+                        items: [
+                          (Icons.schedule_rounded, tr('По времени')),
+                          (Icons.music_note_rounded, tr('По трекам')),
+                        ],
+                        selected: mode,
+                        onChanged: (i) {
+                          tick();
+                          setSheet(() => mode = i);
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      Material(
+                        color: cs.surfaceContainer,
+                        borderRadius: BorderRadius.circular(24),
+                        clipBehavior: Clip.antiAlias,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: mode == 0
+                              ? [
+                                  for (var i = 0; i < timeRows.length; i++) ...[
+                                    if (i > 0) Divider(height: 1, thickness: 0.5, indent: 20, endIndent: 20, color: cs.outlineVariant.withValues(alpha: .35)),
+                                    ListTile(
+                                      tileColor: Colors.transparent,
+                                      title: Text(timeRows[i].$2, style: const TextStyle(fontWeight: FontWeight.w700)),
+                                      trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+                                      onTap: () {
+                                        tick();
+                                        audio.setSleepAfterTracks(null);
+                                        audio.setSleepTimer(Duration(minutes: timeRows[i].$1));
+                                        Navigator.pop(ctx);
+                                      },
+                                    ),
+                                  ],
+                                ]
+                              : [
+                                  for (var i = 0; i < trackRows.length; i++) ...[
+                                    if (i > 0) Divider(height: 1, thickness: 0.5, indent: 20, endIndent: 20, color: cs.outlineVariant.withValues(alpha: .35)),
+                                    ListTile(
+                                      tileColor: Colors.transparent,
+                                      title: Text(trackRows[i].$2, style: const TextStyle(fontWeight: FontWeight.w700)),
+                                      trailing: Icon(Icons.chevron_right_rounded, color: cs.onSurfaceVariant),
+                                      onTap: () {
+                                        tick();
+                                        audio.setSleepTimer(null);
+                                        audio.setSleepAfterTracks(trackRows[i].$1);
+                                        Navigator.pop(ctx);
+                                      },
+                                    ),
+                                  ],
+                                ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+}
+
+/// Tracks imported from the phone + the import button.
+/// In liked, a playlist or added from the phone — what [deleteFromLibrary] can remove.
+Future<bool> inLibrary(Track t) async {
+  if (t.source == 'local') return true;
+  final key = '${t.source}:${t.id}';
+  final favs = await favorites().catchError((_) => <Track>[]);
+  if (favs.any((f) => '${f.source}:${f.id}' == key)) return true;
+  final pls = await playlists().catchError((_) => <PlaylistInfo>[]);
+  return pls.any((p) => p.tracks.any((x) => '${x.source}:${x.id}' == key));
+}
+
+/// Out of the whole library: liked, every playlist that has it, and the file itself
+/// for a track added from the phone.
+Future<void> deleteFromLibrary(BuildContext context, Track t) async {
+  final favs = await favorites().catchError((_) => <Track>[]);
+  final pls = await playlists().catchError((_) => <PlaylistInfo>[]);
+  final key = '${t.source}:${t.id}';
+  final liked = favs.any((f) => '${f.source}:${f.id}' == key);
+  final inPls = [for (final p in pls) if (p.tracks.any((x) => '${x.source}:${x.id}' == key)) p];
+  if (!context.mounted) return;
+  final where = [
+    if (liked) tr('из любимого'),
+    if (inPls.isNotEmpty) tr('из плейлистов: {n}').replaceAll('{n}', '${inPls.length}'),
+    if (t.source == 'local') tr('с телефона'),
+  ].join(', ');
+  if (!await showPolyConfirmDialog(
+    context,
+    title: tr('Удалить трек?'),
+    message: tr('«{t}» удалится {w}.').replaceAll('{t}', t.title).replaceAll('{w}', where),
+  )) {
+    return;
+  }
+  try {
+    if (liked) await toggleTrackFavoriteWithWave(t);
+    for (final p in inPls) {
+      await removeFromPlaylist(id: p.id, source: t.source, trackId: t.id);
+    }
+    if (t.source == 'local') await deleteImported(id: t.id);
+  } catch (_) {
+    if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(tr('Не удалось удалить трек'))));
+  }
+  if (liked) favoritesVersion.value++;
+  if (inPls.isNotEmpty) playlistsVersion.value++;
+  if (!liked && inPls.isEmpty) playlistsVersion.value++;
+}
+
+List<Track> _latestAllVisible = const [];
+
+/// «Треки»: all my music in one list — liked, from every playlist and from the phone.
+class _AllTracks extends StatefulWidget {
+  const _AllTracks({
+    this.query = '',
+    required this.selection,
+    this.hPad = 16,
+    this.bottomPad = 24,
+  });
+  final String query;
+  final TrackSelection selection;
+  final double hPad;
+  final double bottomPad;
+  @override
+  State<_AllTracks> createState() => _AllTracksState();
+}
+
+Future<List<Track>> allTracks() async {
+  final r = await Future.wait([favorites(), playlists(), importedTracks()]);
+  final seen = <String>{};
+  return [
+    for (final t in [...r[0] as List<Track>, for (final p in r[1] as List<PlaylistInfo>) ...p.tracks, ...r[2] as List<Track>])
+      if (seen.add('${t.source}:${t.id}')) t,
+  ];
+}
+
+/// Clears static in-memory library/favorites caches on sign-out or account switch.
+void resetLibraryMemoryCaches() {
+  _FavoritesPageState._cachedFavs = const [];
+  _PlaylistGridState._cachedLists = {};
+  _PlaylistGridState._cachedFav = const [];
+  _PlaylistGridState._cachedIds = const [];
+  _PlaylistGridState._cachedDownloaded = const {};
+  _AllTracksState._cachedAll = const [];
+}
+
+class _AllTracksState extends State<_AllTracks> {
+  static List<Track> _cachedAll = const [];
+  List<Track> _tracks = _cachedAll;
+  bool _loaded = _cachedAll.isNotEmpty;
+  Timer? _debounce;
+  bool _loading = false;
+
+  void _reload() {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 90), _loadAll);
+  }
+
+  Future<void> _loadAll() async {
+    if (_loading) return;
+    _loading = true;
+    try {
+      final list = await allTracks();
+      _cachedAll = list;
+      if (mounted) {
+        setState(() {
+          _tracks = list;
+          _loaded = true;
+        });
+      }
+    } catch (_) {
+      if (mounted && !_loaded) setState(() => _loaded = true);
+    } finally {
+      _loading = false;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    favoritesVersion.addListener(_reload);
+    playlistsVersion.addListener(_reload);
+    _loadAll();
+  }
+
+  @override
+  void dispose() {
+    _debounce?.cancel();
+    favoritesVersion.removeListener(_reload);
+    playlistsVersion.removeListener(_reload);
+    super.dispose();
+  }
+  bool busy = false;
+
+  Future<void> pick() async {
+    final files = await FilePicker.pickFiles(type: FileType.audio);
+    if (files.isEmpty) return;
+    setState(() => busy = true);
+    var n = 0;
+    for (final f in files) {
+      if (f.path == null) continue;
+      try {
+        await importFile(srcPath: f.path!, title: f.name);
+        n++;
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    setState(() => busy = false);
+    await _loadAll();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(n > 0 ? tr('Добавлено: {n}').replaceAll('{n}', tracksWord(n)) : tr('Не удалось добавить файлы'))));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final sel = widget.selection;
+    final l = _tracks;
+    final q = widget.query.trim().toLowerCase();
+    final pairs = <(int, Track)>[
+      for (var i = 0; i < l.length; i++)
+        if (q.isEmpty || _trackMatchesQueryLower(l[i], q)) (i, l[i]),
+    ];
+    final visible = [for (final pair in pairs) pair.$2];
+    _latestAllVisible = visible;
+    return SliverMainAxisGroup(
+      slivers: [
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(widget.hPad, 0, widget.hPad, 12),
+          sliver: SliverToBoxAdapter(
+            child: _ListHeader(
+              title: tr('Все треки'),
+              count: q.isNotEmpty ? pairs.length : l.length,
+              actions: [
+                IconButton.filledTonal(
+                  style: _roundBtnFor(context),
+                  tooltip: tr('Добавить с телефона'),
+                  onPressed: busy ? null : pick,
+                  icon: busy ? const SizedBox.square(dimension: 18, child: CircularProgressIndicator(strokeWidth: 2)) : const Icon(Icons.create_new_folder_rounded),
+                ),
+                if (l.isNotEmpty)
+                  IconButton.filled(
+                    style: _roundBtnFor(context),
+                    tooltip: tr('Перемешать'),
+                    onPressed: () => audio.playList(l, 0, shuffle: true),
+                    icon: const Icon(Icons.shuffle_rounded),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(widget.hPad, 0, widget.hPad, widget.bottomPad),
+          sliver: (!_loaded && l.isEmpty)
+              ? const SliverToBoxAdapter(child: SizedBox.shrink())
+              : l.isEmpty
+                  ? SliverToBoxAdapter(child: _Empty(tr('Здесь будет вся твоя музыка: любимое, плейлисты и треки с телефона.')))
+                  : pairs.isEmpty
+                      ? SliverToBoxAdapter(child: _Empty(tr('Ничего не найдено')))
+                      : TrackGroup(
+                          sliver: true,
+                          tracks: visible,
+                          selection: sel,
+                          onPlay: (fi) => audio.playList(l, pairs[fi].$1),
+                          removeLabel: tr('Удалить из медиатеки'),
+                          onRemove: (fi) => deleteFromLibrary(context, l[pairs[fi].$1]),
+                        ),
+        ),
+      ],
+    );
+  }
+}
+
+/// Tap on the stats: the most-listened artists.
+Future<void> topArtistsSheet(BuildContext context, {List<(String, int)>? of}) async {
+  final top = of ?? await topArtists(limit: 10);
+  if (!context.mounted) return;
+  await showModalBottomSheet(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    constraints: const BoxConstraints(maxWidth: 560),
+    builder: (ctx) => SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.8),
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          children: [
+            Text(tr('Топ исполнителей'), style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800)),
+            const SizedBox(height: 8),
+            if (top.isEmpty) _Empty(tr('Послушай что-нибудь — здесь появится статистика')),
+            for (var i = 0; i < top.length; i++)
+              ListTile(
+                tileColor: Colors.transparent,
+                leading: Text('${i + 1}', style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
+                title: Text(top[i].$1, maxLines: 1, overflow: TextOverflow.ellipsis),
+                trailing: Text('${top[i].$2}'),
+              ),
+          ],
+        ),
+      ),
+    ),
+  );
+}

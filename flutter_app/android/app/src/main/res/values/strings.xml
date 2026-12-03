@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="poly_dream_name">Poly Music AOD</string>
+    <string name="poly_widget_name">Poly Music AOD</string>
+    <string name="poly_widget_description">Always-On Display: логотип Poly, играющий трек и карточка профиля</string>
+</resources>

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Resources looked up by name or referenced by AOD DreamService / AppWidget: never shrink them away. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@drawable/ic_star_mono,@mipmap/ic_launcher,@drawable/ic_launcher_foreground,@drawable/ic_launcher_background,@drawable/ic_launcher_monochrome,@layout/poly_aod_widget,@xml/poly_aod_widget_info,@xml/poly_dream_info,@string/poly_dream_name,@string/poly_widget_name,@string/poly_widget_description" />

@@ -1,0 +1,1170 @@
+//! Moving in from other services: a link to a playlist / album / likes on YouTube
+//! (Music), SoundCloud, Spotify or Yandex Music → its name and tracks.
+//!
+//! YouTube and SoundCloud tracks are playable as they are. Spotify and Yandex only
+//! give "artist — title" lists; the app then matches each line with [`import_match`]
+//! (YouTube Music first, SoundCloud second) and shows progress.
+//!
+//! Links come from users, so only fixed API hosts of the services are requested and
+//! only ids parsed from the link go into those requests.
+
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::sync::{LazyLock, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::core::{https_host, host_is, to_track, Track, RT};
+
+const LIMIT: usize = 1000;
+
+static IMPORT_HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .expect("import http client")
+});
+
+/// Lightweight per-run circuit breaker: if YouTube Music is blocked/throttled
+/// on the user's network (e.g. Russia without VPN/Zapret), switch straight to
+/// SoundCloud instead of hanging 10-36s on every single track.
+static YT_CONSEC_FAILS: AtomicU32 = AtomicU32::new(0);
+static YT_SKIP_UNTIL: LazyLock<StdMutex<Option<Instant>>> = LazyLock::new(|| StdMutex::new(None));
+
+fn reset_yt_circuit() {
+    YT_CONSEC_FAILS.store(0, AtomicOrdering::Relaxed);
+    *YT_SKIP_UNTIL.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+fn yt_is_skipped() -> bool {
+    let mut g = YT_SKIP_UNTIL.lock().unwrap_or_else(|p| p.into_inner());
+    match *g {
+        Some(until) if Instant::now() < until => true,
+        Some(_) => {
+            *g = None;
+            false
+        }
+        None => false,
+    }
+}
+
+fn note_yt_success() {
+    YT_CONSEC_FAILS.store(0, AtomicOrdering::Relaxed);
+}
+
+fn note_yt_failure() {
+    let fails = YT_CONSEC_FAILS.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+    if fails >= 2 {
+        *YT_SKIP_UNTIL.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Instant::now() + Duration::from_secs(90));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportItem {
+    pub title: String,
+    pub artist: String,
+    pub duration_sec: f64,
+    /// Already playable (YouTube / SoundCloud); None = match it with `import_match`.
+    pub track: Option<Track>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportList {
+    /// youtube | soundcloud | spotify | yandex
+    pub service: String,
+    pub name: String,
+    pub items: Vec<ImportItem>,
+}
+
+fn playable(t: Track) -> ImportItem {
+    ImportItem { title: t.title.clone(), artist: t.artist.clone(), duration_sec: t.duration_sec, track: Some(t) }
+}
+
+/// The first link in a shared text ("Послушай … https://…").
+fn first_url(text: &str) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !matches!(*c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}'))
+        .collect();
+    if let Some(uri_start) = cleaned.find("spotify:") {
+        let raw: String = cleaned[uri_start..].chars().take_while(|c| !c.is_whitespace()).collect();
+        let parts: Vec<&str> = raw.split(':').collect();
+        if let ["spotify", kind, id] = parts.as_slice() {
+            if matches!(*kind, "playlist" | "album" | "track") && id_ok(id) {
+                return Some(format!("https://open.spotify.com/{kind}/{id}"));
+            }
+        }
+    }
+    let i = cleaned.find("https://").or_else(|| cleaned.find("http://"))?;
+    let mut url: String = cleaned[i..].chars().take_while(|c| !c.is_whitespace()).collect();
+    while url.ends_with(['.', ',', ';', ')', ']', '>', '"', '\'', '»']) {
+        url.pop();
+    }
+    Some(url.replacen("http://", "https://", 1))
+}
+
+fn query_param(url: &str, key: &str) -> Option<String> {
+    let q = url.split_once('?')?.1.split('#').next()?;
+    q.split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v.to_string()))
+}
+
+/// Path segments after the host, without query/fragment.
+fn segments(url: &str) -> Vec<String> {
+    let rest = url.strip_prefix("https://").unwrap_or(url);
+    let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
+    path.split(['?', '#']).next().unwrap_or("").split('/').filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+fn id_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 100 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+/// Reads a playlist (or album / likes) from a link.
+pub async fn import_fetch(link: String) -> anyhow::Result<ImportList> {
+    let url = first_url(&link).ok_or_else(|| anyhow::anyhow!("Вставь ссылку на плейлист"))?;
+    let host = https_host(&url).ok_or_else(|| anyhow::anyhow!("Не похоже на ссылку"))?;
+    let seg = segments(&url);
+
+    if host_is(&host, "youtube.com") || host == "youtu.be" {
+        let id = query_param(&url, "list").filter(|l| id_ok(l)).ok_or_else(|| anyhow::anyhow!("Нужна ссылка на плейлист (с list=…)"))?;
+        let (name, list) = RT.spawn(async move { polyhrome_provider_youtube::playlist(&id, LIMIT).await }).await??;
+        return Ok(ImportList {
+            service: "youtube".into(),
+            name: if name.is_empty() { "YouTube".into() } else { name },
+            items: list.into_iter().map(to_track).map(playable).collect(),
+        });
+    }
+    if host_is(&host, "soundcloud.com") {
+        // on.soundcloud.com short links redirect to the real page; SoundCloud's own
+        // resolver takes the canonical soundcloud.com URL.
+        let canonical = if host == "on.soundcloud.com" { follow_redirect(&url).await? } else { url.clone() };
+        anyhow::ensure!(
+            https_host(&canonical).is_some_and(|h| h == "soundcloud.com" || h == "m.soundcloud.com"),
+            "Не получилось открыть ссылку SoundCloud"
+        );
+        let canonical = canonical.replacen("://m.soundcloud.com", "://soundcloud.com", 1);
+        let (name, list) = RT.spawn(async move { polyhrome_provider_soundcloud::collection(&canonical, LIMIT).await }).await??;
+        anyhow::ensure!(!list.is_empty(), "В этой ссылке нет треков");
+        return Ok(ImportList {
+            service: "soundcloud".into(),
+            name: if name.is_empty() { "SoundCloud".into() } else { name },
+            // DRM-only label tracks can't play from SoundCloud: they get matched elsewhere.
+            items: list
+                .into_iter()
+                .map(|(c, ok)| {
+                    let t = to_track(c);
+                    if ok {
+                        playable(t)
+                    } else {
+                        ImportItem { title: t.title, artist: t.artist, duration_sec: t.duration_sec, track: None }
+                    }
+                })
+                .collect(),
+        });
+    }
+    if host == "open.spotify.com"
+        || host == "play.spotify.com"
+        || host == "spotify.link"
+        || host == "spoti.fi"
+        || host == "spotify.app.link"
+    {
+        let canonical = if host == "open.spotify.com" || host == "play.spotify.com" {
+            url.clone()
+        } else {
+            follow_spotify_redirects(&url).await?
+        };
+        let c_host = https_host(&canonical).unwrap_or_default();
+        anyhow::ensure!(
+            c_host == "open.spotify.com" || c_host == "play.spotify.com",
+            "Не получилось открыть короткую ссылку Spotify"
+        );
+        let c_seg = segments(&canonical);
+        let (kind, id) = parse_spotify_target(&c_seg)
+            .ok_or_else(|| anyhow::anyhow!("Нужна ссылка на плейлист или альбом Spotify"))?;
+        return RT.spawn(spotify(kind, id)).await?;
+    }
+    if host_is(&host, "music.yandex.ru")
+        || host_is(&host, "music.yandex.com")
+        || host_is(&host, "music.yandex.by")
+        || host_is(&host, "music.yandex.kz")
+        || ((host_is(&host, "yandex.ru") || host_is(&host, "yandex.com"))
+            && seg.first().map(String::as_str) == Some("music"))
+    {
+        let ya_seg = if seg.first().map(String::as_str) == Some("music") {
+            seg[1..].to_vec()
+        } else {
+            seg
+        };
+        return RT.spawn(yandex(ya_seg)).await?;
+    }
+    anyhow::bail!("Поддерживаются YouTube, YouTube Music, SoundCloud, Spotify и Яндекс Музыка")
+}
+
+/// One redirect hop of a short link, without fetching the target page.
+async fn follow_redirect(url: &str) -> anyhow::Result<String> {
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+    let r = client.get(url).send().await?;
+    Ok(r.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("").split('?').next().unwrap_or("").to_string())
+}
+
+fn parse_spotify_target(seg: &[String]) -> Option<(String, String)> {
+    let s: Vec<&str> = seg
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !p.starts_with("intl-") && *p != "embed" && *p != "embed-legacy")
+        .collect();
+    match s.as_slice() {
+        [k, id, ..] if matches!(*k, "playlist" | "album" | "track") && id_ok(id) => {
+            Some(((*k).to_string(), (*id).to_string()))
+        }
+        ["user", _, k, id, ..] if matches!(*k, "playlist" | "album" | "track") && id_ok(id) => {
+            Some(((*k).to_string(), (*id).to_string()))
+        }
+        _ => None,
+    }
+}
+
+async fn follow_spotify_redirects(url: &str) -> anyhow::Result<String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(12))
+        .build()?;
+    let mut cur = url.to_string();
+    for _ in 0..4 {
+        let host = https_host(&cur).unwrap_or_default();
+        if host == "open.spotify.com" || host == "play.spotify.com" {
+            return Ok(cur);
+        }
+        let r = client
+            .get(&cur)
+            .header(
+                reqwest::header::USER_AGENT,
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .send()
+            .await?;
+        let Some(loc) = r.headers().get("location").and_then(|v| v.to_str().ok()) else {
+            break;
+        };
+        if loc.starts_with("https://") || loc.starts_with("http://") {
+            cur = loc.replacen("http://", "https://", 1);
+        } else {
+            break;
+        }
+    }
+    Ok(cur)
+}
+
+fn find_spotify_entity<'a>(node: &'a Value, depth: usize) -> Option<&'a Value> {
+    if depth > 14 {
+        return None;
+    }
+    match node {
+        Value::Object(m) => {
+            if let Some(ent) = m.get("entity").filter(|v| v.is_object()) {
+                if ent.get("trackList").is_some() || ent.get("name").is_some() || ent.get("title").is_some() {
+                    return Some(ent);
+                }
+            }
+            if m.get("trackList").and_then(Value::as_array).is_some() {
+                return Some(node);
+            }
+            m.values().find_map(|v| find_spotify_entity(v, depth + 1))
+        }
+        Value::Array(a) => a.iter().find_map(|v| find_spotify_entity(v, depth + 1)),
+        _ => None,
+    }
+}
+
+fn extract_next_data_json(html: &str) -> Option<Value> {
+    let start = html.find("id=\"__NEXT_DATA__\"").or_else(|| html.find("id='__NEXT_DATA__'"))?;
+    let json_start = html[start..].find('>').map(|i| start + i + 1)?;
+    let json_end = html[json_start..].find("</script>").map(|i| json_start + i)?;
+    serde_json::from_str::<Value>(&html[json_start..json_end]).ok()
+}
+
+fn parse_spotify_entity(entity: &Value) -> anyhow::Result<ImportList> {
+    let name = entity
+        .get("name")
+        .or_else(|| entity.get("title"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Spotify")
+        .to_string();
+    let items: Vec<ImportItem> = match entity.get("trackList").and_then(Value::as_array) {
+        Some(list) => list
+            .iter()
+            .filter_map(|t| {
+                let title = t
+                    .get("title")
+                    .or_else(|| t.get("name"))
+                    .and_then(Value::as_str)?
+                    .trim()
+                    .to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                let artist = t
+                    .get("subtitle")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        t.get("artists").and_then(Value::as_array).map(|arr| {
+                            arr.iter()
+                                .filter_map(|a| a.get("name").and_then(Value::as_str))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                    })
+                    .unwrap_or_default();
+                let duration_sec = t
+                    .get("duration")
+                    .or_else(|| t.get("duration_ms"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    / 1000.0;
+                Some(ImportItem { title, artist, duration_sec, track: None })
+            })
+            .collect(),
+        None => vec![ImportItem {
+            title: name.clone(),
+            artist: entity
+                .get("artists")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|a| a.get("name").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .or_else(|| entity.get("subtitle").and_then(Value::as_str).map(str::to_string))
+                .unwrap_or_default(),
+            duration_sec: entity
+                .get("duration")
+                .or_else(|| entity.get("duration_ms"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                / 1000.0,
+            track: None,
+        }],
+    };
+    anyhow::ensure!(!items.is_empty(), "В плейлисте нет доступных треков");
+    Ok(ImportList { service: "spotify".into(), name, items })
+}
+
+/// Spotify without an API key: the public embed page carries the list as JSON.
+async fn spotify(kind: String, id: String) -> anyhow::Result<ImportList> {
+    let attempts = [
+        (
+            format!("https://open.spotify.com/embed/{kind}/{id}"),
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        ),
+        (
+            format!("https://open.spotify.com/embed/{kind}/{id}?utm_source=generator"),
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+        ),
+    ];
+
+    let mut saw_rate_or_block = false;
+    let mut saw_not_found = false;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for (idx, (url, ua)) in attempts.iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+        }
+        let resp = match super::core::http()
+            .get(url)
+            .header(reqwest::header::USER_AGENT, *ua)
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(reqwest::header::REFERER, "https://open.spotify.com/")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let html = match resp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                last_err = Some(e.into());
+                continue;
+            }
+        };
+
+        if let Some(data) = extract_next_data_json(&html) {
+            let entity = data
+                .pointer("/props/pageProps/state/data/entity")
+                .or_else(|| find_spotify_entity(&data, 0));
+            if let Some(ent) = entity {
+                if let Ok(list) = parse_spotify_entity(ent) {
+                    return Ok(list);
+                }
+            }
+            let page_status = data
+                .pointer("/props/pageProps/statusCode")
+                .or_else(|| data.pointer("/props/pageProps/state/data/status"))
+                .and_then(Value::as_u64)
+                .unwrap_or(status as u64);
+            if matches!(page_status, 403 | 429 | 451 | 500..=599) || matches!(status, 403 | 429 | 451 | 500..=599) {
+                saw_rate_or_block = true;
+            } else if page_status == 404 || status == 404 {
+                saw_not_found = true;
+            }
+        } else if matches!(status, 403 | 429 | 451 | 500..=599) {
+            saw_rate_or_block = true;
+        } else if status == 404 {
+            saw_not_found = true;
+        }
+    }
+
+    if saw_rate_or_block {
+        anyhow::bail!("Spotify временно ограничил доступ с этой сети — попробуй ещё раз");
+    }
+    if saw_not_found {
+        anyhow::bail!("Плейлист закрыт или не найден");
+    }
+    if let Some(e) = last_err {
+        return Err(e);
+    }
+    anyhow::bail!("Плейлист закрыт или не найден")
+}
+
+fn parse_yandex_target(seg: &[String]) -> Option<(String, Option<(String, String)>)> {
+    let s: Vec<&str> = seg
+        .iter()
+        .map(String::as_str)
+        .filter(|p| !matches!(*p, "iframe" | "ru" | "en" | "kz" | "by"))
+        .collect();
+    match s.as_slice() {
+        ["users", owner, "playlists" | "playlist", kind, ..] if id_ok(owner) && id_ok(kind) => Some((
+            format!("https://api.music.yandex.net/users/{owner}/playlists/{kind}"),
+            Some(((*owner).to_string(), (*kind).to_string())),
+        )),
+        ["playlists" | "playlist", uuid, ..] if id_ok(uuid) => {
+            Some((format!("https://api.music.yandex.net/playlist/{uuid}"), None))
+        }
+        ["album" | "albums", id, ..] if id_ok(id) => {
+            Some((format!("https://api.music.yandex.net/albums/{id}/with-tracks"), None))
+        }
+        _ => None,
+    }
+}
+
+/// Yandex Music public API (no account needed for public playlists and albums).
+async fn yandex(seg: Vec<String>) -> anyhow::Result<ImportList> {
+    let (api, legacy_owner_kind) = parse_yandex_target(&seg)
+        .ok_or_else(|| anyhow::anyhow!("Нужна ссылка на плейлист или альбом Яндекс Музыки"))?;
+
+    // Try native Android API client identity first (less prone to SmartCaptcha),
+    // then calm retry with Mobile Chrome UA, then web handler fallback for user playlists.
+    let mut json = Value::Null;
+    let mut last_err: Option<anyhow::Error> = None;
+    let attempts = [
+        ("Yandex-Music-API", Some("YandexMusicAndroid/24023621")),
+        ("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126 Mobile Safari/537.36", None),
+    ];
+    for (attempt, (ua, ym_client)) in attempts.iter().enumerate() {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+        let mut req = IMPORT_HTTP
+            .get(&api)
+            .header(reqwest::header::USER_AGENT, *ua)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "ru-RU,ru;q=0.9");
+        if let Some(cli) = ym_client {
+            req = req.header("X-Yandex-Music-Client", *cli);
+        }
+        match req.send().await {
+            Ok(resp) => match resp.text().await {
+                Ok(body) => {
+                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                        if v.get("result").is_some() {
+                            json = v;
+                            break;
+                        }
+                        if json.is_null() {
+                            json = v;
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e.into()),
+            },
+            Err(e) => last_err = Some(e.into()),
+        }
+    }
+
+    // Legacy web handler fallback for `users/<owner>/playlists/<kind>` when API hits captcha.
+    if json.get("result").is_none() {
+        if let Some((owner, kind)) = legacy_owner_kind {
+            let web_url = format!("https://music.yandex.ru/handlers/playlist.jsx?owner={owner}&kinds={kind}");
+            if let Ok(resp) = IMPORT_HTTP
+                .get(&web_url)
+                .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+                .header(reqwest::header::REFERER, "https://music.yandex.ru/")
+                .header("X-Retpath-Y", "https://music.yandex.ru/")
+                .send()
+                .await
+            {
+                if let Ok(body) = resp.text().await {
+                    if let Ok(v) = serde_json::from_str::<Value>(&body) {
+                        if let Some(pl) = v.get("playlist") {
+                            json = serde_json::json!({ "result": pl });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if json.is_null() {
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        anyhow::bail!("Яндекс Музыка не ответила, попробуй через минуту");
+    }
+    let r = json.get("result").ok_or_else(|| anyhow::anyhow!("Плейлист закрыт или не найден"))?;
+    let name = r.get("title").and_then(Value::as_str).unwrap_or("Яндекс Музыка").to_string();
+    let to_item = |t: &Value| -> Option<ImportItem> {
+        let t = t.get("track").unwrap_or(t);
+        let title = t.get("title")?.as_str()?.trim().to_string();
+        if title.is_empty() {
+            return None;
+        }
+        Some(ImportItem {
+            title,
+            artist: t
+                .get("artists")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.get("name").and_then(Value::as_str)).collect::<Vec<_>>().join(", "))
+                .unwrap_or_default(),
+            duration_sec: t.get("durationMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0,
+            track: None,
+        })
+    };
+    let items: Vec<ImportItem> = if let Some(tracks) = r.get("tracks").and_then(Value::as_array) {
+        tracks.iter().take(LIMIT).filter_map(to_item).collect()
+    } else if let Some(volumes) = r.get("volumes").and_then(Value::as_array) {
+        volumes.iter().filter_map(Value::as_array).flatten().take(LIMIT).filter_map(to_item).collect()
+    } else {
+        Vec::new()
+    };
+    anyhow::ensure!(!items.is_empty(), "В плейлисте нет доступных треков");
+    Ok(ImportList { service: "yandex".into(), name, items })
+}
+
+fn norm(s: &str) -> String {
+    s.to_lowercase()
+        .replace('ё', "е")
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn ru_to_lat(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'а' => out.push('a'),
+            'б' => out.push('b'),
+            'в' => out.push('v'),
+            'г' => out.push('g'),
+            'д' => out.push('d'),
+            'е' | 'ё' => out.push('e'),
+            'ж' => out.push_str("zh"),
+            'з' => out.push('z'),
+            'и' | 'й' => out.push('i'),
+            'к' => out.push('k'),
+            'л' => out.push('l'),
+            'м' => out.push('m'),
+            'н' => out.push('n'),
+            'о' => out.push('o'),
+            'п' => out.push('p'),
+            'р' => out.push('r'),
+            'с' => out.push('s'),
+            'т' => out.push('t'),
+            'у' => out.push('u'),
+            'ф' => out.push('f'),
+            'х' => out.push('h'),
+            'ц' => out.push_str("ts"),
+            'ч' => out.push_str("ch"),
+            'ш' => out.push_str("sh"),
+            'щ' => out.push_str("shch"),
+            'ъ' | 'ь' => {}
+            'ы' => out.push('y'),
+            'э' => out.push('e'),
+            'ю' => out.push_str("yu"),
+            'я' => out.push_str("ya"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn text_matches(hay: &str, needle: &str) -> bool {
+    if hay.is_empty() || needle.is_empty() {
+        return false;
+    }
+    if hay.contains(needle) {
+        return true;
+    }
+    let hay_l = ru_to_lat(hay);
+    let needle_l = ru_to_lat(needle);
+    !needle_l.is_empty() && hay_l.contains(needle_l.as_str())
+}
+
+/// Strips what services add around a title: "(Official Video)", "[Lyrics]",
+/// "feat. …", "- Remastered 2011" — so "Bad Guy (feat. Saraya)" matches "Bad Guy".
+fn core_title(s: &str) -> String {
+    let mut t = s.to_lowercase();
+    for (open, close) in [('(', ')'), ('[', ']')] {
+        while let (Some(a), Some(b)) = (t.find(open), t.find(close)) {
+            if b <= a {
+                break;
+            }
+            t.replace_range(a..=b, " ");
+        }
+    }
+    for cut in [
+        " feat.",
+        " ft.",
+        " featuring ",
+        " - remaster",
+        " - live",
+        " - radio edit",
+        " - single",
+        " - explicit",
+        " - clean",
+        " - official",
+    ] {
+        if let Some(i) = t.find(cut) {
+            t.truncate(i);
+        }
+    }
+    norm(&t)
+}
+
+/// "A, B & C and D feat. E" → [A, B, C, D, E].
+fn split_artists(artist: &str) -> Vec<String> {
+    let mut a = format!(" {} ", artist.to_lowercase());
+    for sep in [" and ", " и ", " x ", " feat. ", " ft. ", " featuring ", " with "] {
+        a = a.replace(sep, ",");
+    }
+    a.split([',', '&', ';', '/']).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+}
+
+/// How well a found track fits the wanted one; None = not the same song.
+fn score(t: &Track, title: &str, artist: &str, duration_sec: f64) -> Option<i32> {
+    // Versions nobody asked for: karaoke, sped up, covers… unless the wanted title has them too.
+    const JUNK: [&str; 17] = [
+        "karaoke", "instrumental", "sped up", "speed up", "slowed", "nightcore", "originally performed",
+        "cover", "remix", "8d audio", "reverb", "piano version", "acoustic version", "tribute", "bootleg",
+        "mashup", "mash-up",
+    ];
+    let (lt, lw) = (t.title.to_lowercase(), title.to_lowercase());
+    if JUNK.iter().any(|j| lt.contains(j) && !lw.contains(j)) {
+        return None;
+    }
+    let want = core_title(title);
+    let got = core_title(&t.title);
+    if want.is_empty() || got.is_empty() {
+        return None;
+    }
+    let want_l = ru_to_lat(&want);
+    let got_l = ru_to_lat(&got);
+    let exact = got == want || (!want_l.is_empty() && got_l == want_l);
+    let title_ok = exact
+        || got.contains(&want)
+        || (want.len() >= 6 && want.contains(&got))
+        || (!want_l.is_empty() && got_l.contains(&want_l))
+        || (want_l.len() >= 6 && want_l.contains(&got_l));
+    if !title_ok {
+        return None;
+    }
+    let mut s = if exact { 3 } else { 1 };
+    let artists: Vec<String> = split_artists(artist).iter().map(|a| norm(a)).filter(|a| !a.is_empty()).collect();
+    let hay = norm(&format!("{} {}", t.artist, t.title));
+    if artists.iter().any(|a| text_matches(&hay, a)) {
+        s += 3;
+    } else if !artists.is_empty() {
+        return None; // same title, other artist: a cover or another song
+    }
+    if duration_sec > 0.0 && t.duration_sec > 0.0 {
+        // SoundCloud Go+ 30-second snippets must rank below full uploads.
+        if duration_sec >= 60.0 && t.duration_sec <= 32.0 {
+            return None;
+        }
+        let d = (t.duration_sec - duration_sec).abs();
+        s += if d <= 5.0 { 2 } else if d <= 15.0 { 1 } else if d > 60.0 { -3 } else { 0 };
+    }
+    (s > 0).then_some(s)
+}
+
+/// One search on one service with an explicit network timeout so a blocked
+/// provider fails fast instead of freezing the entire import.
+async fn search_source(query: &str, source: &str) -> anyhow::Result<Vec<Track>> {
+    let budget = if source == "youtube" {
+        Duration::from_secs(6)
+    } else {
+        Duration::from_secs(9)
+    };
+    let res = tokio::time::timeout(budget, async {
+        match source {
+            "youtube" => polyhrome_provider_youtube::search_music(query).await,
+            _ => polyhrome_provider_soundcloud::search_tracks(query).await,
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("{source} search timeout"))??;
+    Ok(res.into_iter().map(to_track).collect())
+}
+
+/// The copies that are clearly this song, best first.
+fn ranked(found: Vec<Track>, title: &str, artist: &str, duration_sec: f64) -> Vec<Track> {
+    let mut scored: Vec<(i32, Track)> = found
+        .into_iter()
+        .filter_map(|t| score(&t, title, artist, duration_sec).map(|s| (s, t)))
+        .filter(|(s, _)| *s >= 3)
+        .collect();
+    scored.sort_by_key(|(s, _)| -*s);
+    scored.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Whether this copy actually plays here: its stream resolves (a SoundCloud Go+ preview,
+/// a blocked or removed video don't). The answer is cached, so the first play is quicker.
+pub(crate) async fn plays(t: &Track) -> bool {
+    let budget = if t.source == "youtube" {
+        Duration::from_secs(7)
+    } else {
+        Duration::from_secs(10)
+    };
+    tokio::time::timeout(budget, super::core::resolves(&t.source, &t.id))
+        .await
+        .unwrap_or(false)
+}
+
+/// The first of up to `limit` good matches that really plays.
+async fn first_playable(cands: Vec<Track>) -> Option<Track> {
+    let limit = if cands.first().is_some_and(|t| t.source == "soundcloud") { 6 } else { 3 };
+    for t in cands.into_iter().take(limit) {
+        if plays(&t).await {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Ok(Some) found · Ok(None) at least one provider answered and nothing fits/plays ·
+/// Err = both YouTube and SoundCloud failed with network errors.
+///
+/// Crucial for networks where YouTube is blocked/throttled (e.g. Russia without VPN):
+/// YouTube failure NEVER aborts before trying SoundCloud, and after 2 consecutive
+/// YouTube failures the circuit breaker switches straight to SoundCloud for 90s.
+async fn match_once(title: &str, artist: &str, duration_sec: f64) -> anyhow::Result<Option<Track>> {
+    let first_artist = split_artists(artist).into_iter().next().unwrap_or_default();
+    let query = format!("{first_artist} {title}").trim().to_string();
+    if query.is_empty() {
+        return Ok(None);
+    }
+
+    let mut yt_answered_ok = false;
+    let mut yt_err: Option<anyhow::Error> = None;
+
+    if !yt_is_skipped() {
+        match search_source(&query, "youtube").await {
+            Ok(yt_found) => {
+                let cands = ranked(yt_found, title, artist, duration_sec);
+                if cands.is_empty() {
+                    yt_answered_ok = true;
+                    note_yt_success();
+                } else if let Some(t) = first_playable(cands).await {
+                    note_yt_success();
+                    return Ok(Some(t));
+                } else {
+                    // Search answered, but stream resolve failed (common when googlevideo.com is throttled).
+                    note_yt_failure();
+                    yt_answered_ok = true;
+                }
+            }
+            Err(e) => {
+                note_yt_failure();
+                yt_err = Some(e);
+            }
+        }
+    }
+
+    match search_source(&query, "soundcloud").await {
+        Ok(sc_found) => {
+            if let Some(t) = first_playable(ranked(sc_found, title, artist, duration_sec)).await {
+                return Ok(Some(t));
+            }
+            // Also try clean title + transliterated artist on SoundCloud if first query had Cyrillic/Latin mix
+            // and artist wasn't empty.
+            let alt_artist = ru_to_lat(&first_artist);
+            if !first_artist.is_empty() && alt_artist != first_artist {
+                let alt_q = format!("{alt_artist} {title}").trim().to_string();
+                if let Ok(sc_alt) = search_source(&alt_q, "soundcloud").await {
+                    if let Some(t) = first_playable(ranked(sc_alt, title, artist, duration_sec)).await {
+                        return Ok(Some(t));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        Err(sc_err) => {
+            if yt_answered_ok {
+                Ok(None)
+            } else {
+                Err(yt_err.unwrap_or(sc_err))
+            }
+        }
+    }
+}
+
+/// Other copies of a song on YouTube Music and SoundCloud, best first, without `skip`
+/// (source, id): what plays instead when that one won't (Go+ preview, blocked video).
+pub(crate) async fn alternatives(title: &str, artist: &str, duration_sec: f64, skip: (&str, &str)) -> Vec<Track> {
+    let first_artist = split_artists(artist).into_iter().next().unwrap_or_default();
+    let query = format!("{first_artist} {title}").trim().to_string();
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let (yt, sc) = tokio::join!(search_source(&query, "youtube"), search_source(&query, "soundcloud"));
+    let mut scored: Vec<(i32, Track)> = yt
+        .unwrap_or_default()
+        .into_iter()
+        .chain(sc.unwrap_or_default())
+        .filter(|t| !(t.source == skip.0 && t.id == skip.1))
+        .filter_map(|t| score(&t, title, artist, duration_sec).map(|s| (s, t)))
+        .filter(|(s, _)| *s >= 3)
+        .collect();
+    scored.sort_by_key(|(s, _)| -*s);
+    scored.into_iter().map(|(_, t)| t).take(4).collect()
+}
+
+/// Finds "artist — title" here (YouTube Music, then SoundCloud). None when nothing is
+/// clearly the same song — a wrong match is worse than a gap the user can see.
+pub async fn import_match(title: String, artist: String, duration_sec: f64) -> Option<Track> {
+    RT.spawn(async move { match_once(&title, &artist, duration_sec).await.ok().flatten() }).await.ok().flatten()
+}
+
+// ───────────────────────── background import job
+// Runs in the core's runtime, independent of the screen: leaving the app or the page
+// doesn't stop it, only `import_cancel` does. Network trouble is waited out instead of
+// counted as "not found".
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Default)]
+pub struct ImportJob {
+    pub running: bool,
+    pub cancelled: bool,
+    pub name: String,
+    pub playlist_id: String,
+    pub total: u32,
+    pub done: u32,
+    pub found: u32,
+    /// "artist — title" the services answered for but had nothing that fits.
+    pub not_found: Vec<String>,
+    /// Couldn't be checked (no connection for minutes): worth another try later.
+    pub failed: Vec<String>,
+    /// Waiting for the network right now.
+    pub waiting: bool,
+}
+
+static JOB: Mutex<Option<ImportJob>> = Mutex::new(None);
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+fn job<R>(f: impl FnOnce(&mut ImportJob) -> R) -> Option<R> {
+    JOB.lock().unwrap_or_else(|p| p.into_inner()).as_mut().map(f)
+}
+
+/// The current (or last finished) import, for the progress screen.
+pub fn import_status() -> Option<ImportJob> {
+    JOB.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+pub fn import_cancel() {
+    CANCEL.store(true, Ordering::SeqCst);
+}
+
+/// Forgets a finished import (the screen starts fresh).
+pub fn import_clear() {
+    let mut j = JOB.lock().unwrap_or_else(|p| p.into_inner());
+    if j.as_ref().is_some_and(|j| !j.running) {
+        *j = None;
+    }
+}
+
+enum Outcome {
+    Found(Track),
+    NotFound,
+    Failed,
+    Cancelled,
+}
+
+async fn match_with_retry(title: &str, artist: &str, duration_sec: f64) -> Outcome {
+    const WAITS_SEC: [u64; 6] = [2, 4, 6, 10, 15, 15];
+    for (attempt, &wait) in WAITS_SEC.iter().enumerate() {
+        if CANCEL.load(Ordering::SeqCst) {
+            return Outcome::Cancelled;
+        }
+        match match_once(title, artist, duration_sec).await {
+            Ok(Some(t)) => return Outcome::Found(t),
+            Ok(None) => return Outcome::NotFound,
+            Err(_) => {
+                if attempt + 1 >= WAITS_SEC.len() {
+                    break;
+                }
+                job(|j| j.waiting = true);
+                for _ in 0..wait * 2 {
+                    if CANCEL.load(Ordering::SeqCst) {
+                        return Outcome::Cancelled;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+        }
+    }
+    Outcome::Failed
+}
+
+/// Starts moving `list` into a new playlist `name` (and likes, if `like`).
+pub fn import_start(list: ImportList, name: String, like: bool) -> anyhow::Result<()> {
+    {
+        let j = JOB.lock().unwrap_or_else(|p| p.into_inner());
+        anyhow::ensure!(!j.as_ref().is_some_and(|j| j.running), "Перенос уже идёт");
+    }
+    reset_yt_circuit();
+    let name = if name.trim().is_empty() { list.name.clone() } else { name.trim().to_string() };
+    let playlist = super::library::create_playlist(name.clone())?;
+    CANCEL.store(false, Ordering::SeqCst);
+    *JOB.lock().unwrap_or_else(|p| p.into_inner()) = Some(ImportJob {
+        running: true,
+        name,
+        playlist_id: playlist.id.clone(),
+        total: list.items.len() as u32,
+        ..Default::default()
+    });
+    RT.spawn(run(list.items, playlist.id, like));
+    Ok(())
+}
+
+async fn run(items: Vec<ImportItem>, playlist_id: String, like: bool) {
+    use futures_util::StreamExt;
+    let n = items.len();
+    // Decided result per position: Some(Some(track)) found, Some(None) not found/failed.
+    let mut results: Vec<Option<Option<Track>>> = vec![None; n];
+    let mut flushed = 0usize;
+    // Every item goes through the check: a direct YouTube / SoundCloud track is kept if it
+    // plays, otherwise (and for Spotify / Yandex) the same song is looked for elsewhere.
+    let pending: Vec<usize> = (0..items.len()).collect();
+    let label = |it: &ImportItem| if it.artist.is_empty() { it.title.clone() } else { format!("{} — {}", it.artist, it.title) };
+    let mut stream = futures_util::stream::iter(pending.into_iter().map(|i| {
+        let it = items[i].clone();
+        async move {
+            if let Some(t) = &it.track {
+                if plays(t).await {
+                    return (i, Outcome::Found(t.clone()));
+                }
+            }
+            (i, match_with_retry(&it.title, &it.artist, it.duration_sec).await)
+        }
+    }))
+    .buffer_unordered(4);
+
+    // Adds the decided prefix to the playlist, in the source order.
+    let flush = |results: &Vec<Option<Option<Track>>>, flushed: &mut usize, all: bool| {
+        let mut batch = Vec::new();
+        while *flushed < results.len() {
+            match &results[*flushed] {
+                Some(Some(t)) => batch.push(t.clone()),
+                Some(None) => {}
+                None if all => {}
+                None => break,
+            }
+            *flushed += 1;
+        }
+        if !batch.is_empty() {
+            let _ = super::library::add_tracks_to_playlist(playlist_id.clone(), batch.clone());
+            if like {
+                let _ = super::library::like_tracks(batch);
+            }
+        }
+    };
+    flush(&results, &mut flushed, false);
+
+    while let Some((i, outcome)) = stream.next().await {
+        match outcome {
+            Outcome::Found(t) => {
+                results[i] = Some(Some(t));
+                job(|j| {
+                    j.found += 1;
+                    j.done += 1;
+                    j.waiting = false;
+                });
+            }
+            Outcome::NotFound => {
+                results[i] = Some(None);
+                let l = label(&items[i]);
+                job(|j| {
+                    j.not_found.push(l);
+                    j.done += 1;
+                    j.waiting = false;
+                });
+            }
+            Outcome::Failed => {
+                results[i] = Some(None);
+                let l = label(&items[i]);
+                job(|j| {
+                    j.failed.push(l);
+                    j.done += 1;
+                });
+            }
+            Outcome::Cancelled => results[i] = Some(None),
+        }
+        flush(&results, &mut flushed, false);
+    }
+    // Cancelled or finished: whatever was found goes in.
+    flush(&results, &mut flushed, true);
+    let cancelled = CANCEL.load(Ordering::SeqCst);
+    job(|j| {
+        j.running = false;
+        j.waiting = false;
+        j.cancelled = cancelled;
+    });
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn parses_yandex_playlist_and_album_variants() {
+        let s1 = segments("https://music.yandex.ru/playlists/636d2947-3ec1-a5d6-9a11-a28fdaaa8fb7?utm_source=desktop&utm_medium=copy_link");
+        assert_eq!(
+            parse_yandex_target(&s1).map(|(u, _)| u),
+            Some("https://api.music.yandex.net/playlist/636d2947-3ec1-a5d6-9a11-a28fdaaa8fb7".into())
+        );
+        let s2 = segments("https://music.yandex.ru/playlist/636d2947-3ec1-a5d6-9a11-a28fdaaa8fb7");
+        assert_eq!(
+            parse_yandex_target(&s2).map(|(u, _)| u),
+            Some("https://api.music.yandex.net/playlist/636d2947-3ec1-a5d6-9a11-a28fdaaa8fb7".into())
+        );
+        let s3 = segments("https://music.yandex.ru/users/music-blog/playlists/2131");
+        assert_eq!(
+            parse_yandex_target(&s3),
+            Some((
+                "https://api.music.yandex.net/users/music-blog/playlists/2131".into(),
+                Some(("music-blog".into(), "2131".into())),
+            ))
+        );
+    }
+
+    #[test]
+    fn score_handles_yo_and_cyrillic_latin_translit() {
+        let sc_track = Track {
+            source: "soundcloud".into(),
+            id: "1".into(),
+            title: "Нюша - Отображенье".into(),
+            artist: "fan_upload".into(),
+            artwork: None,
+            duration_sec: 218.0,
+            url: String::new(),
+        };
+        assert!(score(&sc_track, "Отображенье", "NYUSHA", 218.0).is_some());
+
+        let sc_yo = Track {
+            source: "soundcloud".into(),
+            id: "2".into(),
+            title: "Monetochka - Vse proshlo".into(),
+            artist: "Monetochka".into(),
+            artwork: None,
+            duration_sec: 190.0,
+            url: String::new(),
+        };
+        assert!(score(&sc_yo, "Всё прошло", "Монеточка", 190.0).is_some());
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Network: cargo test --lib import::live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn fetch_and_match() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for link in [
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+            "https://music.youtube.com/playlist?list=PLn9gKKHdePkjbIXppVtZJ6RpRQNQaa6Zc",
+            "https://soundcloud.com/fallinginreverseofficial/sets/popular-monster-3",
+            "https://music.yandex.ru/users/music-blog/playlists/2131",
+            "https://music.yandex.ru/playlists/b0a55e85-65c6-ce15-1478-6c693d6c525c",
+        ] {
+            match rt.block_on(super::import_fetch(link.into())) {
+                Ok(l) => {
+                    println!("{} | {} | {} items | first: {:?}", l.service, l.name, l.items.len(), l.items.first().map(|i| (&i.artist, &i.title, i.track.is_some())));
+                    if l.service != "youtube" {
+                        for it in l.items.iter().filter(|i| i.track.is_none()).take(4) {
+                            let m = rt.block_on(super::import_match(it.title.clone(), it.artist.clone(), it.duration_sec));
+                            println!("   match {} — {} → {:?}", it.artist, it.title, m.map(|t| format!("{} — {} ({})", t.artist, t.title, t.source)));
+                        }
+                    }
+                }
+                Err(e) => println!("ERR {link}: {e}"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod job_live {
+    /// Network: cargo test --lib import::job_live -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn background_job() {
+        let dir = std::env::temp_dir().join(format!("poly-import-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        super::super::library::init_library(dir.to_string_lossy().into()).unwrap();
+        let list = super::RT.block_on(super::import_fetch("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into())).unwrap();
+        super::import_start(list, String::new(), false).unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let j = super::import_status().unwrap();
+            println!("{}/{} found {} not {} failed {} waiting {}", j.done, j.total, j.found, j.not_found.len(), j.failed.len(), j.waiting);
+            if !j.running {
+                let pl = super::super::library::playlists().unwrap();
+                println!("playlist {:?}: {} tracks", j.name, pl.iter().find(|p| p.id == j.playlist_id).map_or(0, |p| p.tracks.len()));
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_match {
+    /// `cargo test --lib live_match -- --ignored --nocapture`: a real song is found and
+    /// the chosen copy's stream resolves (hits YouTube / SoundCloud).
+    #[test]
+    #[ignore]
+    fn finds_a_copy_that_plays() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let t = super::match_once("Bohemian Rhapsody", "Queen", 355.0).await.expect("services answer").expect("found");
+            println!("picked {} {} — {} / {}", t.source, t.id, t.artist, t.title);
+            assert!(super::plays(&t).await, "the picked copy must play");
+        });
+    }
+}

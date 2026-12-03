@@ -1,0 +1,2356 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../api.dart';
+import '../art.dart' show artProvider;
+import '../avatar.dart';
+import '../brand_icons.dart';
+import '../confirm_dialog.dart';
+import '../country_flag_picker.dart';
+import '../crop_page.dart';
+import '../i18n.dart';
+import '../player_extras.dart';
+import '../profile_page.dart';
+import '../profile_theme_source_card.dart';
+import '../social.dart';
+import '../src/rust/api/library.dart';
+import '../sync.dart';
+import '../together.dart' show Together;
+import 'desktop_dialogs.dart' show desktopSolidDialogTheme;
+import 'desktop_motion.dart';
+import 'desktop_qr_login_dialog.dart';
+import 'desktop_theme_tokens.dart';
+
+bool get _inWidgetTest =>
+    WidgetsBinding.instance.runtimeType.toString().contains('Test');
+
+bool get _isDesktopNative =>
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.windows ||
+        defaultTargetPlatform == TargetPlatform.linux);
+
+String get _desktopDeviceName {
+  if (kIsWeb) return 'Web';
+  return switch (defaultTargetPlatform) {
+    TargetPlatform.linux => 'Linux',
+    TargetPlatform.macOS => 'macOS',
+    _ => 'Windows',
+  };
+}
+
+String get _desktopSessionSubtitle {
+  if (kIsWeb) return 'Web';
+  return switch (defaultTargetPlatform) {
+    TargetPlatform.windows => 'Windows Desktop',
+    TargetPlatform.linux => 'Linux Desktop',
+    TargetPlatform.macOS => 'macOS Desktop',
+    _ => 'App',
+  };
+}
+
+/// 1:1 `/desktop` M3 Dark Account view (`V.account`).
+class DesktopAccountView extends StatefulWidget {
+  const DesktopAccountView({super.key, required this.nav});
+
+  final DesktopNavController nav;
+
+  @override
+  State<DesktopAccountView> createState() => _DesktopAccountViewState();
+}
+
+class _DesktopAccountViewState extends State<DesktopAccountView> {
+  int _favCount = 0;
+  int _playlistCount = 0;
+  String _bio = '';
+  bool _syncing = false;
+  bool _loadingSessions = false;
+  List<Map<String, dynamic>> _sessions = const [];
+  bool _emailAuthAvailable = false;
+
+  @override
+  void initState() {
+    super.initState();
+    favoritesVersion.addListener(_onLibraryChanged);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    favoritesVersion.removeListener(_onLibraryChanged);
+    super.dispose();
+  }
+
+  void _onLibraryChanged() {
+    if (!_inWidgetTest) {
+      unawaited(_loadCounts());
+    }
+  }
+
+  Future<void> _load() async {
+    if (_inWidgetTest) return;
+    unawaited(_loadCounts());
+    unawaited(_loadBio());
+    unawaited(_loadAuthMethods());
+    if (Api.instance.signedIn) {
+      await _refreshMeAndSessions();
+    }
+  }
+
+  Future<void> _loadCounts() async {
+    try {
+      final favs = await favorites();
+      final pls = await playlists();
+      if (!mounted) return;
+      setState(() {
+        _favCount = favs.length;
+        _playlistCount = pls.length;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _loadBio() async {
+    try {
+      final raw = await getSetting(key: 'profile_bio_v1');
+      if (!mounted) return;
+      setState(() => _bio = (raw ?? '').trim());
+    } catch (_) {}
+  }
+
+  Future<void> _loadAuthMethods() async {
+    try {
+      final m = await Api.instance.authMethods();
+      if (!mounted) return;
+      setState(() {
+        _emailAuthAvailable = m['email'] == true;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _refreshMeAndSessions() async {
+    if (_inWidgetTest || !Api.instance.signedIn) return;
+    if (mounted) setState(() => _loadingSessions = true);
+    try {
+      final r = await Api.instance.refreshMe(refresh: true);
+      final rawSessions = r['sessions'];
+      final parsed = <Map<String, dynamic>>[];
+      if (rawSessions is List) {
+        for (final item in rawSessions) {
+          if (item is Map) {
+            parsed.add(Map<String, dynamic>.from(item));
+          }
+        }
+      }
+      if (!mounted) return;
+      setState(() {
+        _sessions = parsed;
+        if (r['mail_available'] == true) {
+          _emailAuthAvailable = true;
+        }
+        _loadingSessions = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _loadingSessions = false);
+    }
+  }
+
+  void _snack(String msg) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          behavior: SnackBarBehavior.floating,
+          width: 360,
+        ),
+      );
+  }
+
+  Future<void> _runSync() async {
+    if (_syncing || _inWidgetTest) return;
+    setState(() => _syncing = true);
+    try {
+      await syncNow();
+      await _loadCounts();
+      await _loadBio();
+      _snack(tr('Синхронизация завершена'));
+    } catch (e) {
+      _snack('${tr('Ошибка синхронизации')}: $e');
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
+  }
+
+  Future<void> _openEditProfile(Account acc) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DesktopEditProfileDialog(
+        account: acc,
+        initialBio: _bio,
+      ),
+    );
+    if (saved == true) {
+      profileVersion.value++;
+      invalidateProfileCache();
+      await _loadBio();
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _confirmLogout() async {
+    final ok = await showPolyConfirmDialog(
+      context,
+      title: tr('Выйти из аккаунта?'),
+      message: tr('Локальные данные этого аккаунта на устройстве будут очищены — при следующем входе они снова загрузятся из облака.'),
+      yesLabel: tr('Выйти'),
+      isDanger: true,
+    );
+    if (!ok) return;
+    try {
+      if (Together.instance.active) {
+        await Together.instance.leave();
+      }
+      await flushPendingSyncBeforeLogout();
+      await Api.instance.logout();
+      if (mounted) setState(() => _sessions = const []);
+    } catch (e) {
+      _snack('${tr('Ошибка')}: $e');
+    }
+  }
+
+  Future<void> _openTelegramDialog({required bool linking}) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DesktopTelegramDialog(linking: linking),
+    );
+    if (ok == true) {
+      unawaited(_load());
+      _snack(
+        linking ? tr('Telegram привязан') : tr('Вход через Telegram выполнен'),
+      );
+    }
+  }
+
+  Future<void> _unlinkTelegram() async {
+    final ok = await showPolyConfirmDialog(
+      context,
+      title: tr('Отвязать Telegram?'),
+      message: tr('Убедитесь, что у вас настроен другой способ входа.'),
+      yesLabel: tr('Отвязать'),
+      isDanger: true,
+    );
+    if (!ok) return;
+    try {
+      await Api.instance.unlink('telegram');
+      await _refreshMeAndSessions();
+      _snack(tr('Telegram отвязан'));
+    } catch (e) {
+      _snack('${tr('Ошибка')}: $e');
+    }
+  }
+
+  Future<void> _unlinkGoogle() async {
+    final ok = await showPolyConfirmDialog(
+      context,
+      title: tr('Отвязать Google?'),
+      message: tr('Убедитесь, что у вас настроен другой способ входа.'),
+      yesLabel: tr('Отвязать'),
+      isDanger: true,
+    );
+    if (!ok) return;
+    try {
+      await Api.instance.unlink('google');
+      await _refreshMeAndSessions();
+      _snack(tr('Google отвязан'));
+    } catch (e) {
+      _snack('${tr('Ошибка')}: $e');
+    }
+  }
+
+  Future<void> _openPasswordDialog(Account acc) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DesktopPasswordDialog(hasPassword: acc.hasPassword),
+    );
+    if (ok == true) {
+      unawaited(_refreshMeAndSessions());
+      _snack(tr('Пароль обновлён'));
+    }
+  }
+
+  Future<void> _openQrSecurityDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (_) => const _DesktopQrConfirmDialog(),
+    );
+  }
+
+  Future<void> _openCredentialsDialog({required bool register}) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DesktopCredentialsDialog(
+        register: register,
+        emailAvailable: _emailAuthAvailable,
+      ),
+    );
+    if (ok == true) {
+      unawaited(_load());
+    }
+  }
+
+  Future<void> _renameSession(int id, String currentName) async {
+    final next = await showRenameDeviceDialog(
+      context,
+      currentName: currentName,
+      desktop: true,
+    );
+    if (next == null || next == currentName.trim() || !mounted) return;
+    try {
+      await Api.instance.renameSession(id, next);
+      if (!mounted) return;
+      setState(() {
+        _sessions = [
+          for (final s in _sessions)
+            if ((s['id'] as num?)?.toInt() == id)
+              {...s, 'device': next}
+            else
+              s,
+        ];
+      });
+      _snack(tr('Название устройства обновлено'));
+    } catch (e) {
+      _snack(
+        e is ApiException && e.code != 'network'
+            ? e.message
+            : tr('Не получилось — проверь интернет'),
+      );
+    }
+  }
+
+  Future<void> _revokeSession(int id) async {
+    final ok = await showPolyConfirmDialog(
+      context,
+      title: tr('Выйти на этом устройстве?'),
+      message: tr('Сессия на выбранном устройстве будет завершена.'),
+      yesLabel: tr('Завершить'),
+      isDanger: true,
+    );
+    if (!ok) return;
+    try {
+      await Api.instance.revokeSession(id);
+      await _refreshMeAndSessions();
+      _snack(tr('Сессия завершена'));
+    } catch (e) {
+      _snack('${tr('Ошибка')}: $e');
+    }
+  }
+
+  Future<void> _openDeleteAccountDialog(Account acc) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DesktopDeleteAccountDialog(account: acc),
+    );
+    if (ok == true) {
+      _snack(tr('Аккаунт удалён'));
+      if (mounted) setState(() => _sessions = const []);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<String>(
+      valueListenable: appLang,
+      builder: (_, _, _) => ValueListenableBuilder<Account?>(
+        valueListenable: Api.instance.account,
+        builder: (_, acc, _) {
+          if (acc == null) {
+            return _buildSignedOut(context);
+          }
+          return _buildSignedIn(context, acc);
+        },
+      ),
+    );
+  }
+
+  Widget _buildSignedOut(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(28),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460),
+          child: DesktopCascadeItem(
+            index: 0,
+            child: Container(
+              padding: const EdgeInsets.all(28),
+              decoration: DesktopTokens.panelDecoration(
+                context,
+                color: DesktopTokens.cardSurface(context),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Center(
+                    child: Container(
+                      width: 64,
+                      height: 64,
+                      decoration: BoxDecoration(
+                        color: cs.primaryContainer,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        Icons.person_rounded,
+                        size: 32,
+                        color: cs.onPrimaryContainer,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Text(
+                    tr('Аккаунт Poly Music'),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.4,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    tr(
+                      'Синхронизируйте любимые треки, плейлисты, историю и профиль на всех устройствах',
+                    ),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.4,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  FilledButton.icon(
+                    onPressed: () => _openTelegramDialog(linking: false),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(13),
+                      ),
+                    ),
+                    icon: const TelegramBrandIcon(size: 18),
+                    label: Text(tr('Войти через Telegram')),
+                  ),
+                  const SizedBox(height: 10),
+                  FilledButton.tonalIcon(
+                    onPressed: () => showDesktopQrLoginDialog(context),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(13),
+                      ),
+                    ),
+                    icon: const Icon(Icons.qr_code_2_rounded, size: 19),
+                    label: Text(tr('Войти по QR-коду с телефона')),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () =>
+                              _openCredentialsDialog(register: false),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 13),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: Text(tr('Войти по логину')),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () =>
+                              _openCredentialsDialog(register: true),
+                          style: OutlinedButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(vertical: 13),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                          ),
+                          child: Text(tr('Регистрация')),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSignedIn(BuildContext context, Account acc) {
+    final cs = Theme.of(context).colorScheme;
+    final uname = acc.username ?? '';
+    final dname = acc.displayName ?? '';
+    final displayName =
+        dname.isNotEmpty ? dname : (uname.isNotEmpty ? '@$uname' : acc.title);
+    final hasBanner = acc.bannerUrl != null && acc.bannerUrl!.isNotEmpty;
+    final tgLinked = acc.telegram != null && acc.telegram!.isNotEmpty;
+    final googleLinked = acc.google;
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 40),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // .acc-hero card
+              DesktopCascadeItem(
+                index: 0,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: DesktopTokens.mainSurface(context),
+                    borderRadius:
+                        BorderRadius.circular(DesktopTokens.panelRadius),
+                  ),
+                  foregroundDecoration: BoxDecoration(
+                    borderRadius:
+                        BorderRadius.circular(DesktopTokens.panelRadius),
+                    border: DesktopTokens.panelBorder(context),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (hasBanner)
+                        SizedBox(
+                          height: 148,
+                          child: RepaintBoundary(
+                            child: ShaderMask(
+                              blendMode: BlendMode.dstIn,
+                              shaderCallback: (rect) => const LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  Color(0xE8FFFFFF),
+                                  Color(0xFFFFFFFF),
+                                  Color(0x99FFFFFF),
+                                  Color(0x26FFFFFF),
+                                  Color(0x00FFFFFF),
+                                  Color(0x00FFFFFF),
+                                ],
+                                stops: [0.0, 0.30, 0.62, 0.85, 0.96, 1.0],
+                              ).createShader(rect),
+                              child: SizedBox.expand(
+                                child: _inWidgetTest
+                                    ? DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topLeft,
+                                            end: Alignment.bottomRight,
+                                            colors: [
+                                              cs.primaryContainer
+                                                  .withValues(alpha: 0.55),
+                                              cs.tertiaryContainer
+                                                  .withValues(alpha: 0.35),
+                                            ],
+                                          ),
+                                        ),
+                                      )
+                                    : Image(
+                                        image: artProvider(
+                                          acc.bannerUrl!,
+                                          size: 1024,
+                                        ),
+                                        fit: BoxFit.cover,
+                                        filterQuality: FilterQuality.medium,
+                                        gaplessPlayback: true,
+                                        errorBuilder: (_, _, _) => ColoredBox(
+                                          color: cs.surfaceContainerHigh,
+                                        ),
+                                      ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      Padding(
+                        padding: EdgeInsets.fromLTRB(
+                          22,
+                          hasBanner ? 8 : 22,
+                          22,
+                          22,
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              children: [
+                                AccountAvatar(
+                                  account: acc,
+                                  radius: 36,
+                                ),
+                                const SizedBox(width: 18),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                      Row(
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              displayName,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: const TextStyle(
+                                                fontSize: 22,
+                                                fontWeight: FontWeight.w800,
+                                                letterSpacing: -0.4,
+                                                color: Color(0xFFF5F6F8),
+                                              ),
+                                            ),
+                                          ),
+                                          if (acc.tester) ...[
+                                            const SizedBox(width: 8),
+                                            const BetaBadge(),
+                                          ],
+                                        ],
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        [
+                                          if (uname.isNotEmpty) '@$uname',
+                                          if (acc.email != null &&
+                                              acc.email!.isNotEmpty)
+                                            acc.email!,
+                                        ].join(' · '),
+                                        style: TextStyle(
+                                          fontSize: 13.5,
+                                          color: Colors.white
+                                              .withValues(alpha: 0.62),
+                                        ),
+                                      ),
+                                      if (_bio.isNotEmpty) ...[
+                                        const SizedBox(height: 6),
+                                        Text(
+                                          _bio,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            color: Colors.white
+                                                .withValues(alpha: 0.78),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 18),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 10,
+                              children: [
+                                FilledButton.tonalIcon(
+                                  onPressed: () => _openEditProfile(acc),
+                                  icon: const Icon(Icons.edit_rounded, size: 17),
+                                  label: Text(tr('Редактировать профиль')),
+                                ),
+                                FilledButton.tonalIcon(
+                                  onPressed: () => widget.nav.selectTab(
+                                    DesktopNavTab.profile,
+                                  ),
+                                  icon: const Icon(
+                                    Icons.person_outline_rounded,
+                                    size: 18,
+                                  ),
+                                  label: Text(tr('Открыть профиль')),
+                                ),
+                                FilledButton.tonalIcon(
+                                  onPressed: _confirmLogout,
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor:
+                                        DesktopTokens.err.withValues(alpha: 0.14),
+                                    foregroundColor: DesktopTokens.err,
+                                  ),
+                                  icon: const Icon(
+                                    Icons.logout_rounded,
+                                    size: 17,
+                                  ),
+                                  label: Text(tr('Выйти')),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 22),
+
+              // Синхронизация
+              DesktopCascadeItem(
+                index: 1,
+                child: _AccSection(
+                  title: tr('Синхронизация'),
+                  children: [
+                    ValueListenableBuilder<DateTime?>(
+                      valueListenable: lastSync,
+                      builder: (_, dt, _) {
+                        final syncText = dt == null
+                            ? tr('Ещё не выполнялась')
+                            : _formatSyncTime(dt);
+                        return _AccRow(
+                          leading: _iconBox(
+                            Icons.cloud_done_rounded,
+                            cs.primary,
+                          ),
+                          title: tr('Облако Poly Music'),
+                          subtitle:
+                              '$_favCount ${plural(_favCount, 'трек', 'трека', 'треков', 'track', 'tracks')} · $_playlistCount ${plural(_playlistCount, 'плейлист', 'плейлиста', 'плейлистов', 'playlist', 'playlists')} · $syncText',
+                          trailing: FilledButton.tonalIcon(
+                            onPressed: _syncing ? null : _runSync,
+                            icon: _syncing
+                                ? const SizedBox(
+                                    width: 15,
+                                    height: 15,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.sync_rounded, size: 17),
+                            label: Text(tr('Синхронизировать сейчас')),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 22),
+
+              // Вход и безопасность
+              DesktopCascadeItem(
+                index: 2,
+                child: _AccSection(
+                  title: tr('Вход и безопасность'),
+                  children: [
+                    _AccRow(
+                      leading: Container(
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF2AABEE).withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(11),
+                        ),
+                        child: const Center(child: TelegramBrandIcon(size: 18)),
+                      ),
+                      title: 'Telegram',
+                      subtitle: tgLinked
+                          ? _formatTelegramAccount(acc.telegram!)
+                          : tr('Не привязан'),
+                      trailing: tgLinked
+                          ? TextButton(
+                              onPressed: _unlinkTelegram,
+                              child: Text(tr('Отвязать')),
+                            )
+                          : FilledButton.tonal(
+                              onPressed: () =>
+                                  _openTelegramDialog(linking: true),
+                              child: Text(tr('Привязать')),
+                            ),
+                    ),
+                    _AccRow(
+                      leading: Container(
+                        width: 38,
+                        height: 38,
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(11),
+                        ),
+                        child: const Center(child: GoogleBrandIcon(size: 18)),
+                      ),
+                      title: 'Google',
+                      subtitle: googleLinked
+                          ? tr('Привязан')
+                          : (_isDesktopNative
+                              ? tr(
+                                  'Не привязан (привязка доступна в мобильной/веб-версии)',
+                                )
+                              : tr('Не привязан')),
+                      trailing: googleLinked
+                          ? TextButton(
+                              onPressed: _unlinkGoogle,
+                              child: Text(tr('Отвязать')),
+                            )
+                          : null,
+                    ),
+                    if (acc.email != null && acc.email!.isNotEmpty)
+                      _AccRow(
+                        leading: _iconBox(
+                          Icons.alternate_email_rounded,
+                          cs.primary,
+                        ),
+                        title: tr('Электронная почта'),
+                        subtitle: acc.email!,
+                      ),
+                    _AccRow(
+                      leading: _iconBox(
+                        Icons.password_rounded,
+                        cs.primary,
+                      ),
+                      title: tr('Пароль'),
+                      subtitle: acc.hasPassword
+                          ? tr('Пароль установлен')
+                          : tr('Пароль не задан'),
+                      trailing: FilledButton.tonal(
+                        onPressed: () => _openPasswordDialog(acc),
+                        child: Text(
+                          acc.hasPassword
+                              ? tr('Изменить')
+                              : tr('Установить'),
+                        ),
+                      ),
+                    ),
+                    _AccRow(
+                      leading: _iconBox(
+                        Icons.qr_code_2_rounded,
+                        cs.primary,
+                      ),
+                      title: tr('Вход по QR-коду'),
+                      subtitle: tr(
+                        'Подтвердить вход на другом устройстве или открыть QR',
+                      ),
+                      trailing: Icon(
+                        Icons.chevron_right_rounded,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      onTap: _openQrSecurityDialog,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 22),
+
+              // Активные сессии
+              DesktopCascadeItem(
+                index: 3,
+                child: _AccSection(
+                  title: tr('Активные сессии'),
+                  children: [
+                    if (_loadingSessions)
+                      const Padding(
+                        padding: EdgeInsets.all(20),
+                        child: Center(child: CircularProgressIndicator()),
+                      )
+                    else if (_sessions.isEmpty)
+                      _AccRow(
+                        leading: _iconBox(
+                          Icons.devices_rounded,
+                          DesktopTokens.ok,
+                        ),
+                        title: tr('Текущее устройство'),
+                        subtitle: _desktopSessionSubtitle,
+                      )
+                    else
+                      for (final s in _sessions)
+                        _buildSessionRow(s),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 22),
+
+              // Опасная зона
+              DesktopCascadeItem(
+                index: 4,
+                child: _AccSection(
+                  title: tr('Управление аккаунтом'),
+                  children: [
+                    _AccRow(
+                      leading: _iconBox(
+                        Icons.delete_forever_rounded,
+                        DesktopTokens.err,
+                      ),
+                      title: tr('Удалить аккаунт'),
+                      subtitle: tr(
+                        'Безвозвратно удалит профиль, плейлисты и облачные данные',
+                      ),
+                      trailing: TextButton(
+                        onPressed: () => _openDeleteAccountDialog(acc),
+                        style: TextButton.styleFrom(
+                          foregroundColor: DesktopTokens.err,
+                        ),
+                        child: Text(tr('Удалить')),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSessionRow(Map<String, dynamic> s) {
+    final isCurrent = s['current'] == true;
+    final isOnline = s['online'] == true;
+    final sid = (s['id'] as num?)?.toInt();
+    final lastMs = (s['last_seen'] as num?)?.toInt() ?? 0;
+    final ip = (s['ip'] as String?) ?? '';
+    final dev = (s['device'] ?? s['name'] ?? tr('Устройство')).toString();
+
+    final subTail = <String>[
+      if (isCurrent) tr('Это устройство'),
+      if (!isCurrent && !isOnline && lastMs > 0) _formatSessionDate(lastMs),
+      if (ip.isNotEmpty) ip,
+    ].join(' · ');
+
+    final Widget? subWidget = isOnline
+        ? Row(
+            children: [
+              buildSessionOnlineDot(),
+              const SizedBox(width: 6),
+              Text(
+                tr('Онлайн'),
+                style: const TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: kSessionOnlineColor,
+                ),
+              ),
+              if (subTail.isNotEmpty) ...[
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    '· $subTail',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: Colors.white.withValues(alpha: 0.56),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          )
+        : null;
+
+    return _AccRow(
+      leading: _iconBox(
+        sessionDeviceIcon(dev),
+        isCurrent || isOnline ? DesktopTokens.ok : Colors.white70,
+      ),
+      title: dev,
+      subtitle: isOnline ? null : subTail,
+      subtitleWidget: subWidget,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (sid != null)
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: tr('Переименовать'),
+              onPressed: () => _renameSession(sid, dev),
+              icon: Icon(
+                Icons.edit_rounded,
+                size: 17,
+                color: Colors.white.withValues(alpha: 0.65),
+              ),
+            ),
+          if (isCurrent)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: DesktopTokens.ok.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                tr('Активна'),
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: DesktopTokens.ok,
+                ),
+              ),
+            )
+          else if (sid != null)
+            TextButton(
+              onPressed: () => _revokeSession(sid),
+              child: Text(tr('Завершить')),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _iconBox(IconData icon, Color color) {
+    return Container(
+      width: 38,
+      height: 38,
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(11),
+      ),
+      child: Icon(icon, size: 19, color: color),
+    );
+  }
+
+  String _formatTelegramAccount(Map<String, dynamic> tg) {
+    final username = tg['username'];
+    if (username is String && username.isNotEmpty) {
+      return '@$username';
+    }
+    final name = tg['name'];
+    if (name is String && name.isNotEmpty) {
+      return name;
+    }
+    final id = tg['id'];
+    return 'Telegram ID ${id ?? ''}';
+  }
+
+  String _formatSessionDate(int ms) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(ms);
+    final d = dt.day.toString().padLeft(2, '0');
+    final m = dt.month.toString().padLeft(2, '0');
+    final y = dt.year;
+    final h = dt.hour.toString().padLeft(2, '0');
+    final min = dt.minute.toString().padLeft(2, '0');
+    return '$d.$m.$y $h:$min';
+  }
+
+  String _formatSyncTime(DateTime dt) {
+    final diff = DateTime.now().difference(dt);
+    if (diff.inSeconds < 60) return tr('Синхронизировано только что');
+    if (diff.inMinutes < 60) {
+      return '${tr('Синхронизировано')} ${diff.inMinutes} ${tr('мин назад')}';
+    }
+    final hh = dt.hour.toString().padLeft(2, '0');
+    final mm = dt.minute.toString().padLeft(2, '0');
+    return '${tr('Синхронизировано в')} $hh:$mm';
+  }
+}
+
+class _AccSection extends StatelessWidget {
+  const _AccSection({required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 8),
+          child: Text(
+            title.toUpperCase(),
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.8,
+              color: Colors.white.withValues(alpha: 0.48),
+            ),
+          ),
+        ),
+        Container(
+          decoration: DesktopTokens.panelDecoration(context),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < children.length; i++) ...[
+                if (i > 0)
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    color: Colors.white.withValues(alpha: 0.06),
+                  ),
+                children[i],
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _AccRow extends StatelessWidget {
+  const _AccRow({
+    required this.leading,
+    required this.title,
+    this.subtitle,
+    this.subtitleWidget,
+    this.trailing,
+    this.onTap,
+  });
+
+  final Widget leading;
+  final String title;
+  final String? subtitle;
+  final Widget? subtitleWidget;
+  final Widget? trailing;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final body = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+      child: Row(
+        children: [
+          leading,
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFFF5F6F8),
+                  ),
+                ),
+                if (subtitleWidget != null) ...[
+                  const SizedBox(height: 2),
+                  subtitleWidget!,
+                ] else if (subtitle != null && subtitle!.isNotEmpty) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle!,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: Colors.white.withValues(alpha: 0.56),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (trailing != null) ...[
+            const SizedBox(width: 12),
+            trailing!,
+          ],
+        ],
+      ),
+    );
+    if (onTap == null) return body;
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        hoverColor: Colors.white.withValues(alpha: 0.03),
+        child: body,
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Account Dialogs
+// ---------------------------------------------------------------------------
+
+Widget _buildAccountDialog(
+  BuildContext context, {
+  required double maxWidth,
+  required Widget child,
+}) {
+  return Theme(
+    data: desktopSolidDialogTheme(context),
+    child: Dialog(
+      backgroundColor: DesktopTokens.dialogSurface(context),
+      surfaceTintColor: Colors.transparent,
+      shape: DesktopTokens.dialogShape(context),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: Padding(
+          padding: const EdgeInsets.all(22),
+          child: child,
+        ),
+      ),
+    ),
+  );
+}
+
+class _DesktopEditProfileDialog extends StatefulWidget {
+  const _DesktopEditProfileDialog({
+    required this.account,
+    required this.initialBio,
+  });
+
+  final Account account;
+  final String initialBio;
+
+  @override
+  State<_DesktopEditProfileDialog> createState() =>
+      _DesktopEditProfileDialogState();
+}
+
+class _DesktopEditProfileDialogState extends State<_DesktopEditProfileDialog> {
+  late final TextEditingController _name = TextEditingController(
+    text: widget.account.displayName ?? '',
+  );
+  late final TextEditingController _username = TextEditingController(
+    text: widget.account.username ?? '',
+  );
+  late final TextEditingController _bio = TextEditingController(
+    text: widget.initialBio,
+  );
+  bool _saving = false;
+  bool _busyMedia = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _username.dispose();
+    _bio.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickAvatar() async {
+    if (_busyMedia) return;
+    setState(() {
+      _busyMedia = true;
+      _error = null;
+    });
+    try {
+      final path = await pickAndCrop(
+        context,
+        shape: CropShape.circle,
+        aspectRatio: 1,
+        maxWidth: 512,
+        maxHeight: 512,
+      );
+      if (path != null) {
+        final bytes = await File(path).readAsBytes();
+        await Api.instance.uploadAvatar(bytes);
+      }
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busyMedia = false);
+    }
+  }
+
+  Future<void> _pickBanner() async {
+    if (_busyMedia) return;
+    setState(() {
+      _busyMedia = true;
+      _error = null;
+    });
+    try {
+      final path = await pickAndCrop(
+        context,
+        shape: CropShape.rect,
+        aspectRatio: 3,
+        maxWidth: 1024,
+        maxHeight: 1024,
+      );
+      if (path != null) {
+        final bytes = await File(path).readAsBytes();
+        await Api.instance.uploadBanner(bytes);
+      }
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busyMedia = false);
+    }
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      final dname = _name.text.trim();
+      final uname = _username.text.trim();
+      await Api.instance.updateProfile(
+        displayName: dname,
+        username: uname.isNotEmpty ? uname : null,
+      );
+      await setSetting(key: 'profile_bio_v1', value: _bio.text.trim());
+      if (!_inWidgetTest) {
+        unawaited(syncNow());
+      }
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _buildAccountDialog(
+      context,
+      maxWidth: 480,
+      child: ValueListenableBuilder<Account?>(
+            valueListenable: Api.instance.account,
+            builder: (_, acc, _) {
+              final cur = acc ?? widget.account;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.edit_rounded, size: 20),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          tr('Редактировать профиль'),
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        icon: const Icon(Icons.close_rounded, size: 20),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      AccountAvatar(account: cur, radius: 27),
+                      const SizedBox(width: 14),
+                      Expanded(
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            FilledButton.tonalIcon(
+                              onPressed: _busyMedia ? null : _pickAvatar,
+                              icon: const Icon(
+                                Icons.photo_camera_rounded,
+                                size: 16,
+                              ),
+                              label: Text(tr('Сменить аватар')),
+                            ),
+                            if (cur.avatarUrl != null &&
+                                cur.avatarUrl!.isNotEmpty)
+                              TextButton(
+                                onPressed: _busyMedia
+                                    ? null
+                                    : () async {
+                                        setState(() => _busyMedia = true);
+                                        try {
+                                          await Api.instance.removeAvatar();
+                                        } finally {
+                                          if (mounted) {
+                                            setState(() => _busyMedia = false);
+                                          }
+                                        }
+                                      },
+                                child: Text(tr('Удалить')),
+                              ),
+                            FilledButton.tonalIcon(
+                              onPressed: _busyMedia ? null : _pickBanner,
+                              icon: const Icon(Icons.panorama_rounded, size: 16),
+                              label: Text(tr('Баннер')),
+                            ),
+                            if (cur.bannerUrl != null &&
+                                cur.bannerUrl!.isNotEmpty)
+                              TextButton(
+                                onPressed: _busyMedia
+                                    ? null
+                                    : () async {
+                                        setState(() => _busyMedia = true);
+                                        try {
+                                          await Api.instance.removeBanner();
+                                        } finally {
+                                          if (mounted) {
+                                            setState(() => _busyMedia = false);
+                                          }
+                                        }
+                                      },
+                                child: Text(tr('Убрать баннер')),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: _name,
+                    decoration: InputDecoration(
+                      labelText: tr('Отображаемое имя'),
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _username,
+                    decoration: InputDecoration(
+                      labelText: tr('Короткое имя (@handle)'),
+                      prefixText: '@',
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                      suffixIcon: CountryFlagSuffixButton(controller: _username),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _bio,
+                    maxLines: 3,
+                    maxLength: 160,
+                    decoration: InputDecoration(
+                      labelText: tr('О себе'),
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                  if (_error != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      _error!,
+                      style: const TextStyle(
+                        color: DesktopTokens.err,
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 14),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.of(context).pop(),
+                        child: Text(tr('Отмена')),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: _saving ? null : _save,
+                        child: Text(
+                          _saving ? tr('Сохранение...') : tr('Сохранить'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              );
+            },
+          ),
+    );
+  }
+}
+
+class _DesktopTelegramDialog extends StatefulWidget {
+  const _DesktopTelegramDialog({required this.linking});
+
+  final bool linking;
+
+  @override
+  State<_DesktopTelegramDialog> createState() => _DesktopTelegramDialogState();
+}
+
+class _DesktopTelegramDialogState extends State<_DesktopTelegramDialog> {
+  TgAttempt? _attempt;
+  String? _error;
+  Timer? _pollTimer;
+  bool _starting = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  @override
+  void dispose() {
+    _pollTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _start() async {
+    if (_inWidgetTest) {
+      setState(() => _starting = false);
+      return;
+    }
+    try {
+      final a = await Api.instance.telegramStart(
+        _desktopDeviceName,
+        link: widget.linking,
+      );
+      if (!mounted) return;
+      setState(() {
+        _attempt = a;
+        _starting = false;
+      });
+      await launchUrl(
+        Uri.parse(a.link),
+        mode: LaunchMode.externalApplication,
+      );
+      _pollTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
+        final att = _attempt;
+        if (att == null) return;
+        try {
+          final status = await Api.instance.telegramPoll(att);
+          if (!mounted) return;
+          if (status == 'pending') return;
+          _pollTimer?.cancel();
+          if (status == 'ok') {
+            Navigator.of(context).pop(true);
+          } else {
+            setState(() {
+              _error = switch (status) {
+                'denied' => tr('Вход отклонён в Telegram'),
+                'expired' => tr('Срок действия запроса истёк'),
+                'telegram_taken' =>
+                  tr('Этот Telegram уже привязан к другому аккаунту'),
+                _ => tr('Не удалось завершить вход через Telegram'),
+              };
+            });
+          }
+        } catch (e) {
+          if (mounted) setState(() => _error = '$e');
+        }
+      });
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = '$e';
+          _starting = false;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _buildAccountDialog(
+      context,
+      maxWidth: 420,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+              Row(
+                children: [
+                  const TelegramBrandIcon(size: 20),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      widget.linking
+                          ? tr('Привязка Telegram')
+                          : tr('Вход через Telegram'),
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              if (_starting)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 28),
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (_error != null)
+                Text(
+                  _error!,
+                  style: const TextStyle(color: DesktopTokens.err),
+                )
+              else ...[
+                Text(
+                  tr(
+                    'Подтвердите запрос в боте Telegram и сверьте код подтверждения:',
+                  ),
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    color: Colors.white.withValues(alpha: 0.72),
+                  ),
+                ),
+                if (_attempt != null) ...[
+                  if (_attempt!.confirm.isNotEmpty) ...[
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.05),
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      alignment: Alignment.center,
+                      child: Text(
+                        _attempt!.confirm,
+                        style: const TextStyle(
+                          fontSize: 26,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: 6,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 14),
+                  FilledButton.tonalIcon(
+                    onPressed: () => launchUrl(
+                      Uri.parse(_attempt!.link),
+                      mode: LaunchMode.externalApplication,
+                    ),
+                    icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                    label: Text(tr('Открыть Telegram ещё раз')),
+                  ),
+                ],
+              ],
+            ],
+          ),
+    );
+  }
+}
+
+class _DesktopPasswordDialog extends StatefulWidget {
+  const _DesktopPasswordDialog({required this.hasPassword});
+
+  final bool hasPassword;
+
+  @override
+  State<_DesktopPasswordDialog> createState() => _DesktopPasswordDialogState();
+}
+
+class _DesktopPasswordDialogState extends State<_DesktopPasswordDialog> {
+  final TextEditingController _oldCtrl = TextEditingController();
+  final TextEditingController _newCtrl = TextEditingController();
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _oldCtrl.dispose();
+    _newCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_newCtrl.text.length < 6) {
+      setState(() => _error = tr('Минимум 6 символов'));
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await Api.instance.setPassword(
+        widget.hasPassword ? _oldCtrl.text : null,
+        _newCtrl.text,
+      );
+      if (mounted) Navigator.of(context).pop(true);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _buildAccountDialog(
+      context,
+      maxWidth: 420,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+              Text(
+                widget.hasPassword ? tr('Сменить пароль') : tr('Задать пароль'),
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 14),
+              if (widget.hasPassword) ...[
+                TextField(
+                  controller: _oldCtrl,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: tr('Текущий пароль'),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              TextField(
+                controller: _newCtrl,
+                obscureText: true,
+                onSubmitted: (_) => _submit(),
+                decoration: InputDecoration(
+                  labelText: tr('Новый пароль'),
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: const TextStyle(color: DesktopTokens.err, fontSize: 12.5),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: Text(tr('Отмена')),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _saving ? null : _submit,
+                    child: Text(tr('Сохранить')),
+                  ),
+                ],
+              ),
+            ],
+          ),
+    );
+  }
+}
+
+class _DesktopQrConfirmDialog extends StatefulWidget {
+  const _DesktopQrConfirmDialog();
+
+  @override
+  State<_DesktopQrConfirmDialog> createState() =>
+      _DesktopQrConfirmDialogState();
+}
+
+class _DesktopQrConfirmDialogState extends State<_DesktopQrConfirmDialog> {
+  final TextEditingController _tokenCtrl = TextEditingController();
+  final TextEditingController _codeCtrl = TextEditingController();
+  Map<String, dynamic>? _peeked;
+  bool _busy = false;
+  String? _error;
+  String? _status;
+
+  @override
+  void dispose() {
+    _tokenCtrl.dispose();
+    _codeCtrl.dispose();
+    super.dispose();
+  }
+
+  String _extractToken(String raw) {
+    final t = raw.trim();
+    final idx = t.indexOf('token=');
+    if (idx != -1) {
+      return t.substring(idx + 6).split('&').first;
+    }
+    return t;
+  }
+
+  Future<void> _peek() async {
+    final token = _extractToken(_tokenCtrl.text);
+    if (token.isEmpty) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _status = null;
+    });
+    try {
+      final info = await Api.instance.qrPeek(token);
+      if (mounted) setState(() => _peeked = info);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _confirm() async {
+    final token = _extractToken(_tokenCtrl.text);
+    final code = _codeCtrl.text.trim();
+    if (token.isEmpty || code.length < 4) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await Api.instance.qrConfirm(token, code);
+      if (mounted) {
+        setState(() {
+          _status = tr('Вход подтверждён');
+          _peeked = null;
+        });
+      }
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _buildAccountDialog(
+      context,
+      maxWidth: 460,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+              Row(
+                children: [
+                  const Icon(Icons.qr_code_2_rounded, size: 20),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      tr('Вход по QR-коду'),
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                tr('Вставьте ссылку или токен с другого устройства, чтобы подтвердить вход, либо откройте QR-код для входа.'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: Colors.white.withValues(alpha: 0.65),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _tokenCtrl,
+                      decoration: InputDecoration(
+                        labelText: tr('QR-токен или ссылка'),
+                        border: const OutlineInputBorder(),
+                        isDense: true,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton.tonal(
+                    onPressed: _busy ? null : _peek,
+                    child: Text(tr('Проверить')),
+                  ),
+                ],
+              ),
+              if (_peeked != null) ...[
+                const SizedBox(height: 14),
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.04),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        '${tr('Устройство')}: ${_peeked!['device'] ?? 'Desktop'}',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _codeCtrl,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                          LengthLimitingTextInputFormatter(4),
+                        ],
+                        decoration: InputDecoration(
+                          labelText: tr('4-значный код с экрана'),
+                          border: const OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          TextButton(
+                            onPressed: _busy
+                                ? null
+                                : () async {
+                                    await Api.instance.qrDeny(
+                                      _extractToken(_tokenCtrl.text),
+                                    );
+                                    if (mounted) {
+                                      setState(() => _peeked = null);
+                                    }
+                                  },
+                            child: Text(tr('Отклонить')),
+                          ),
+                          const SizedBox(width: 8),
+                          FilledButton(
+                            onPressed: _busy ? null : _confirm,
+                            child: Text(tr('Подтвердить')),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _error!,
+                  style: const TextStyle(color: DesktopTokens.err, fontSize: 12.5),
+                ),
+              ],
+              if (_status != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _status!,
+                  style: const TextStyle(color: DesktopTokens.ok, fontSize: 13),
+                ),
+              ],
+              const SizedBox(height: 14),
+              Divider(color: Colors.white.withValues(alpha: 0.08)),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  showDesktopQrLoginDialog(context);
+                },
+                icon: const Icon(Icons.qr_code_rounded, size: 18),
+                label: Text(tr('Показать QR-код для входа')),
+              ),
+            ],
+          ),
+    );
+  }
+}
+
+class _DesktopCredentialsDialog extends StatefulWidget {
+  const _DesktopCredentialsDialog({
+    required this.register,
+    required this.emailAvailable,
+  });
+
+  final bool register;
+  final bool emailAvailable;
+
+  @override
+  State<_DesktopCredentialsDialog> createState() =>
+      _DesktopCredentialsDialogState();
+}
+
+class _DesktopCredentialsDialogState extends State<_DesktopCredentialsDialog> {
+  final TextEditingController _handle = TextEditingController();
+  final TextEditingController _pass = TextEditingController();
+  final TextEditingController _name = TextEditingController();
+  final TextEditingController _code = TextEditingController();
+  late bool _register = widget.register;
+  bool _emailMode = false;
+  bool _codeSent = false;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _handle.dispose();
+    _pass.dispose();
+    _name.dispose();
+    _code.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final h = _handle.text.trim();
+    if (h.isEmpty) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      if (_emailMode) {
+        if (!_codeSent) {
+          await Api.instance.emailStart(h, 'login');
+          if (mounted) setState(() => _codeSent = true);
+          return;
+        }
+        await Api.instance.emailVerify(
+          h,
+          _code.text.trim(),
+          _desktopDeviceName,
+        );
+        if (mounted) Navigator.of(context).pop(true);
+        return;
+      }
+
+      final p = _pass.text;
+      if (p.isEmpty) return;
+      final handle = (_register || h.startsWith('@')) ? h.replaceFirst(RegExp(r'^@+'), '') : h;
+      if (handle.isEmpty) return;
+      if (_register) {
+        final dname = _name.text.trim();
+        await Api.instance.register(
+          handle,
+          p,
+          _desktopDeviceName,
+          displayName: dname.isNotEmpty ? dname : null,
+        );
+      } else {
+        await Api.instance.login(handle, p, _desktopDeviceName);
+      }
+      if (mounted) Navigator.of(context).pop(true);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return _buildAccountDialog(
+      context,
+      maxWidth: 420,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _emailMode
+                          ? tr('Вход по почте')
+                          : (_register ? tr('Регистрация') : tr('Вход в аккаунт')),
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              if (_register && !_emailMode) ...[
+                TextField(
+                  controller: _name,
+                  decoration: InputDecoration(
+                    labelText: tr('Имя (необязательно)'),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
+              TextField(
+                controller: _handle,
+                decoration: InputDecoration(
+                  labelText: _emailMode
+                      ? tr('Электронная почта')
+                      : (_register
+                          ? tr('Логин (@handle)')
+                          : tr('Логин или email')),
+                  border: const OutlineInputBorder(),
+                  isDense: true,
+                  suffixIcon: (_register && !_emailMode)
+                      ? CountryFlagSuffixButton(controller: _handle)
+                      : null,
+                ),
+              ),
+              const SizedBox(height: 12),
+              if (_emailMode) ...[
+                if (_codeSent)
+                  TextField(
+                    controller: _code,
+                    decoration: InputDecoration(
+                      labelText: tr('Код из письма'),
+                      border: const OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+              ] else
+                TextField(
+                  controller: _pass,
+                  obscureText: true,
+                  onSubmitted: (_) => _submit(),
+                  decoration: InputDecoration(
+                    labelText: tr('Пароль'),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: const TextStyle(color: DesktopTokens.err, fontSize: 12.5),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (!_emailMode)
+                        TextButton(
+                          onPressed: () => setState(() {
+                            _register = !_register;
+                            _error = null;
+                          }),
+                          child: Text(
+                            _register
+                                ? tr('Уже есть аккаунт')
+                                : tr('Создать аккаунт'),
+                          ),
+                        ),
+                      if (widget.emailAvailable)
+                        TextButton(
+                          onPressed: () => setState(() {
+                            _emailMode = !_emailMode;
+                            _codeSent = false;
+                            _error = null;
+                          }),
+                          child: Text(
+                            _emailMode ? tr('По паролю') : tr('По почте'),
+                          ),
+                        ),
+                    ],
+                  ),
+                  FilledButton(
+                    onPressed: _busy ? null : _submit,
+                    child: Text(
+                      _emailMode
+                          ? (_codeSent ? tr('Войти') : tr('Отправить код'))
+                          : (_register ? tr('Создать') : tr('Войти')),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+    );
+  }
+}
+
+class _DesktopDeleteAccountDialog extends StatefulWidget {
+  const _DesktopDeleteAccountDialog({required this.account});
+
+  final Account account;
+
+  @override
+  State<_DesktopDeleteAccountDialog> createState() =>
+      _DesktopDeleteAccountDialogState();
+}
+
+class _DesktopDeleteAccountDialogState
+    extends State<_DesktopDeleteAccountDialog> {
+  final TextEditingController _pass = TextEditingController();
+  final TextEditingController _code = TextEditingController();
+  bool _codeSent = false;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _pass.dispose();
+    _code.dispose();
+    super.dispose();
+  }
+
+  Future<void> _sendCode() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await Api.instance.deleteStart();
+      if (mounted) setState(() => _codeSent = true);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _delete() async {
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await Api.instance.deleteAccount(
+        password: widget.account.hasPassword ? _pass.text : null,
+        code: !widget.account.hasPassword &&
+                widget.account.email != null &&
+                widget.account.email!.isNotEmpty
+            ? _code.text.trim()
+            : null,
+      );
+      await forgetSyncState();
+      if (mounted) Navigator.of(context).pop(true);
+    } on ApiException catch (e) {
+      if (mounted) setState(() => _error = e.message);
+    } catch (e) {
+      if (mounted) setState(() => _error = '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final needsPass = widget.account.hasPassword;
+    final needsEmailCode = !needsPass &&
+        widget.account.email != null &&
+        widget.account.email!.isNotEmpty;
+
+    return _buildAccountDialog(
+      context,
+      maxWidth: 440,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+              Text(
+                tr('Удалить аккаунт?'),
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                  color: DesktopTokens.err,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                tr('Все данные, плейлисты и облачная синхронизация будут удалены безвозвратно.'),
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Colors.white.withValues(alpha: 0.72),
+                ),
+              ),
+              const SizedBox(height: 12),
+              if (needsPass)
+                TextField(
+                  controller: _pass,
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: tr('Текущий пароль'),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                )
+              else if (needsEmailCode) ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _code,
+                        decoration: InputDecoration(
+                          labelText: tr('Код из письма'),
+                          border: const OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.tonal(
+                      onPressed: _busy ? null : _sendCode,
+                      child: Text(
+                        _codeSent ? tr('Повторить') : tr('Отправить'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _error!,
+                  style: const TextStyle(color: DesktopTokens.err, fontSize: 12.5),
+                ),
+              ],
+              const SizedBox(height: 16),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    child: Text(tr('Отмена')),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    onPressed: _busy ? null : _delete,
+                    style: FilledButton.styleFrom(
+                      backgroundColor: DesktopTokens.err,
+                      foregroundColor: Colors.white,
+                    ),
+                    child: Text(tr('Удалить навсегда')),
+                  ),
+                ],
+              ),
+            ],
+          ),
+    );
+  }
+}

@@ -1,0 +1,741 @@
+package com.polyhrom.poly_music
+
+import android.appwidget.AppWidgetManager
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.media.MediaScannerConnection
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.MediaStore
+import android.provider.Settings
+import android.view.WindowManager
+import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.ryanheise.audioservice.AudioServiceActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
+import kotlin.math.min
+
+// audio_service needs its activity so the background engine and the UI share one Flutter engine.
+class MainActivity : AudioServiceActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        PolyAodHost.attachActivity(this)
+        handleIncomingAodIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingAodIntent(intent)
+    }
+
+    private fun handleIncomingAodIntent(intent: Intent?) {
+        if (intent == null) return
+        val launchAod = intent.getBooleanExtra(EXTRA_LAUNCH_AOD, false)
+        if (launchAod) {
+            intent.removeExtra(EXTRA_LAUNCH_AOD)
+            val snap = PolyAodRenderer.loadSnapshot(this)
+            PolyAodHost.setInAodMode(applicationContext, true)
+            applyAodWindowFlags(snap.brightness)
+            PolyAodHost.notifyDartScreenOffTrigger()
+        }
+        val widgetCmd = intent.getStringExtra(EXTRA_WIDGET_CMD)
+        if (!widgetCmd.isNullOrBlank()) {
+            intent.removeExtra(EXTRA_WIDGET_CMD)
+            PolyAodHost.deliverOrQueueWidgetCmd(widgetCmd)
+        }
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        PolyAodHost.bindEngine(applicationContext, this, flutterEngine)
+
+        // Live progress/status stream for background Android OTA downloads.
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "poly/install_events").setStreamHandler(
+            object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    OtaDownloadBus.attachSink(events)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    OtaDownloadBus.attachSink(null)
+                }
+            },
+        )
+
+        // In-app updates: Dart or OtaDownloadService downloads & verifies the APK
+        // into files/ota_update/, this hands it to the system installer.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "poly/install").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startBackgroundDownload" -> {
+                    val url = call.argument<String>("url")?.trim().orEmpty()
+                    val sha256 = call.argument<String>("sha256")?.trim().orEmpty()
+                    val versionName = call.argument<String>("versionName")?.trim().orEmpty()
+                    val fileName = call.argument<String>("fileName")?.trim().orEmpty().ifEmpty { "poly-update.apk" }
+                    val authHeader = call.argument<String>("authHeader")
+                    if (url.isEmpty() || sha256.length != 64) {
+                        result.error("bad_args", "missing url or sha256", null)
+                    } else {
+                        OtaDownloadService.start(
+                            context = applicationContext,
+                            url = url,
+                            sha256 = sha256,
+                            versionName = versionName,
+                            fileName = fileName,
+                            authHeader = authHeader,
+                        )
+                        result.success(true)
+                    }
+                }
+                "cancelBackgroundDownload" -> {
+                    OtaDownloadService.cancel(applicationContext)
+                    result.success(null)
+                }
+                "getBackgroundDownloadState" -> {
+                    result.success(OtaDownloadBus.currentSnapshot())
+                }
+                "canInstall" -> result.success(
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()
+                )
+                "askPermission" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startActivity(
+                            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                    result.success(null)
+                }
+                // The installed APK: the base an update patch is applied to.
+                "apkPath" -> result.success(applicationInfo.sourceDir)
+                // Launcher icon: enable the chosen alias, disable the others (the app keeps running).
+                "setIcon" -> {
+                    val want = call.argument<String>("name")
+                    val all = call.argument<List<String>>("all") ?: emptyList()
+                    if (want == null || want !in all) {
+                        result.error("bad_icon", "unknown icon", null)
+                    } else {
+                        val pm = packageManager
+                        for (n in all) {
+                            pm.setComponentEnabledSetting(
+                                ComponentName(this, "$packageName.$n"),
+                                if (n == want) PackageManager.COMPONENT_ENABLED_STATE_ENABLED else PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
+                                PackageManager.DONT_KILL_APP,
+                            )
+                        }
+                        result.success(null)
+                    }
+                }
+                "install" -> {
+                    val path = call.argument<String>("path")
+                    val file = path?.let { File(it) }
+                    val dir = File(filesDir, "ota_update").canonicalFile
+                    // Only our own update folder, nothing else on the device.
+                    if (file == null || !file.isFile || file.canonicalFile.parentFile != dir) {
+                        result.error("bad_path", "not an update file", null)
+                    } else {
+                        val uri = FileProvider.getUriForFile(this, "$packageName.ota_update_provider", file)
+                        startActivity(
+                            Intent(Intent.ACTION_VIEW)
+                                .setDataAndType(uri, "application/vnd.android.package-archive")
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                        result.success(null)
+                    }
+                }
+                "isUnmeteredWifi" -> {
+                    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    val ok = if (cm == null) {
+                        false
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val net = cm.activeNetwork
+                        val caps = net?.let { cm.getNetworkCapabilities(it) }
+                        caps != null && (
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                            )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        val info = cm.activeNetworkInfo
+                        @Suppress("DEPRECATION")
+                        info != null && info.isConnected && info.type == ConnectivityManager.TYPE_WIFI
+                    }
+                    result.success(ok)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun applyAodWindowFlags(brightness: Float) {
+        runOnUiThread {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(true)
+                    setTurnScreenOn(true)
+                } else {
+                    window.addFlags(
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                            WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                    )
+                }
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                val ctrl = WindowCompat.getInsetsController(window, window.decorView)
+                ctrl.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                ctrl.hide(WindowInsetsCompat.Type.systemBars())
+                val lp = window.attributes
+                lp.screenBrightness = brightness.coerceIn(0.01f, 1.0f)
+                window.attributes = lp
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    internal fun setWindowBrightnessOnly(brightness: Float) {
+        runOnUiThread {
+            try {
+                val lp = window.attributes
+                lp.screenBrightness = brightness.coerceIn(0.01f, 1.0f)
+                window.attributes = lp
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    internal fun clearAodWindowFlags() {
+        runOnUiThread {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    setShowWhenLocked(false)
+                    setTurnScreenOn(false)
+                }
+                window.clearFlags(
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                        WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON,
+                )
+                val ctrl = WindowCompat.getInsetsController(window, window.decorView)
+                ctrl.show(WindowInsetsCompat.Type.systemBars())
+                val lp = window.attributes
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                window.attributes = lp
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        clearAodWindowFlags()
+        PolyAodHost.detachActivity(this)
+        super.onDestroy()
+    }
+
+    companion object {
+        const val EXTRA_LAUNCH_AOD = "poly_launch_aod"
+        const val EXTRA_WIDGET_CMD = "poly_widget_cmd"
+    }
+}
+
+private object PolyAodHost {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    @Volatile
+    private var appContext: Context? = null
+
+    @Volatile
+    private var currentActivity: MainActivity? = null
+
+    @Volatile
+    private var channel: MethodChannel? = null
+
+    @Volatile
+    private var pendingWidgetCmd: String? = null
+
+    @Volatile
+    private var pendingAutoAod: Boolean = false
+
+    @Volatile
+    private var inAodMode: Boolean = false
+
+    @Volatile
+    private var lastAutoWakeMs: Long = 0L
+
+    @Volatile
+    private var autoScreenOffEnabled: Boolean = false
+
+    @Volatile
+    private var autoChargingOnly: Boolean = false
+
+    @Volatile
+    private var isMusicPlaying: Boolean = false
+
+    @Volatile
+    private var receiverRegistered: Boolean = false
+
+    @Suppress("DEPRECATION")
+    private fun acquireBriefWakeLock(context: Context) {
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_DIM_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "poly_music:aod_wake",
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire(2800L)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent?) {
+            if (intent?.action != Intent.ACTION_SCREEN_OFF) return
+            val nowMs = SystemClock.elapsedRealtime()
+            if (inAodMode && (nowMs - lastAutoWakeMs) < 2500L) return
+            if (inAodMode) {
+                val appCtx = appContext ?: context.applicationContext ?: context
+                inAodMode = false
+                syncScreenOffReceiver(appCtx)
+                currentActivity?.clearAodWindowFlags()
+                notifyDartExitAod()
+                return
+            }
+            if (!autoScreenOffEnabled || !isMusicPlaying) return
+            if (autoChargingOnly && !isDeviceCharging(context)) return
+
+            lastAutoWakeMs = nowMs
+            inAodMode = true
+            acquireBriefWakeLock(context)
+
+            val act = currentActivity
+            val canBackgroundWake = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+                Settings.canDrawOverlays(context)
+
+            if (act != null) {
+                val snap = PolyAodRenderer.loadSnapshot(context)
+                act.applyAodWindowFlags(snap.brightness)
+                try {
+                    context.startActivity(
+                        Intent(context, MainActivity::class.java)
+                            .putExtra(MainActivity.EXTRA_LAUNCH_AOD, true)
+                            .addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_NO_ANIMATION,
+                            ),
+                    )
+                } catch (_: Throwable) {
+                }
+                notifyDartScreenOffTrigger()
+            } else if (canBackgroundWake) {
+                pendingAutoAod = true
+                try {
+                    context.startActivity(
+                        Intent(context, MainActivity::class.java)
+                            .putExtra(MainActivity.EXTRA_LAUNCH_AOD, true)
+                            .addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_NO_ANIMATION,
+                            ),
+                    )
+                } catch (_: Throwable) {
+                }
+            } else {
+                inAodMode = false
+            }
+        }
+    }
+
+    fun setInAodMode(ctx: Context, active: Boolean) {
+        inAodMode = active
+        if (!active) pendingAutoAod = false
+        syncScreenOffReceiver(appContext ?: ctx.applicationContext ?: ctx)
+    }
+
+    fun notifyDartExitAod() {
+        pendingAutoAod = false
+        val ch = channel ?: return
+        mainHandler.post {
+            try {
+                ch.invokeMethod("onExitAodTrigger", null)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun attachActivity(activity: MainActivity) {
+        appContext = activity.applicationContext
+        currentActivity = activity
+    }
+
+    fun detachActivity(activity: MainActivity) {
+        if (currentActivity === activity) {
+            currentActivity = null
+        }
+    }
+
+    fun notifyDartScreenOffTrigger() {
+        val ch = channel
+        if (ch != null) {
+            mainHandler.post {
+                try {
+                    ch.invokeMethod("onScreenOffTrigger", null)
+                } catch (_: Throwable) {
+                }
+            }
+        } else {
+            pendingAutoAod = true
+        }
+    }
+
+    fun deliverOrQueueWidgetCmd(cmd: String) {
+        val ch = channel
+        if (ch != null) {
+            mainHandler.post {
+                try {
+                    ch.invokeMethod("onWidgetAction", mapOf("cmd" to cmd))
+                } catch (_: Throwable) {
+                    pendingWidgetCmd = cmd
+                }
+            }
+        } else {
+            pendingWidgetCmd = cmd
+        }
+    }
+
+    fun bindEngine(ctx: Context, activity: MainActivity, engine: FlutterEngine) {
+        appContext = ctx
+        currentActivity = activity
+
+        // Hydrate initial flags from SharedPreferences
+        val prefs = ctx.getSharedPreferences(PolyAodRenderer.PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.getString(PolyAodRenderer.KEY_STATE_JSON, null)?.let { raw ->
+            try {
+                val j = JSONObject(raw)
+                autoScreenOffEnabled = j.optBoolean("autoScreenOff", false)
+                autoChargingOnly = j.optBoolean("autoChargingOnly", false)
+                isMusicPlaying = j.optBoolean("playing", false)
+            } catch (_: Throwable) {
+            }
+        }
+        syncScreenOffReceiver(ctx)
+
+        val aodChannel = MethodChannel(engine.dartExecutor.binaryMessenger, "poly/aod")
+        channel = aodChannel
+        aodChannel.setMethodCallHandler { call, result ->
+            val appCtx = appContext ?: activity.applicationContext
+            when (call.method) {
+                "syncState" -> {
+                    val stateJson = call.argument<String>("stateJson") ?: "{}"
+                    try {
+                        val j = JSONObject(stateJson)
+                        autoScreenOffEnabled = j.optBoolean("autoScreenOff", false)
+                        autoChargingOnly = j.optBoolean("autoChargingOnly", false)
+                        isMusicPlaying = j.optBoolean("playing", false)
+                    } catch (_: Throwable) {
+                    }
+                    appCtx.getSharedPreferences(PolyAodRenderer.PREFS_NAME, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(PolyAodRenderer.KEY_STATE_JSON, stateJson)
+                        .apply()
+                    syncScreenOffReceiver(appCtx)
+                    PolyAodWidgetProvider.updateAllWidgets(appCtx)
+                    result.success(true)
+                }
+                "enterAodMode" -> {
+                    val b = (call.argument<Double>("brightness") ?: 0.12).toFloat()
+                    setInAodMode(appCtx, true)
+                    currentActivity?.applyAodWindowFlags(b)
+                    result.success(true)
+                }
+                "setAodBrightness" -> {
+                    val b = (call.argument<Double>("brightness") ?: 0.12).toFloat()
+                    currentActivity?.setWindowBrightnessOnly(b)
+                    result.success(true)
+                }
+                "exitAodMode" -> {
+                    setInAodMode(appCtx, false)
+                    currentActivity?.clearAodWindowFlags()
+                    result.success(true)
+                }
+                "getCapabilities" -> {
+                    val canOverlay = Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+                        Settings.canDrawOverlays(appCtx)
+                    val mgr = AppWidgetManager.getInstance(appCtx)
+                    val canPin = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        mgr.isRequestPinAppWidgetSupported
+                    val widgetCount = try {
+                        mgr.getAppWidgetIds(ComponentName(appCtx, PolyAodWidgetProvider::class.java)).size
+                    } catch (_: Throwable) {
+                        0
+                    }
+                    val cmd = pendingWidgetCmd
+                    pendingWidgetCmd = null
+                    val autoAod = pendingAutoAod
+                    pendingAutoAod = false
+                    result.success(
+                        mapOf(
+                            "canDrawOverlays" to canOverlay,
+                            "canPinWidget" to canPin,
+                            "widgetCount" to widgetCount,
+                            "filesDir" to appCtx.filesDir.absolutePath,
+                            "pendingWidgetCmd" to cmd,
+                            "pendingAutoAod" to autoAod,
+                        ),
+                    )
+                }
+                "requestOverlayPermission" -> {
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            appCtx.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:${appCtx.packageName}"),
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                        }
+                        result.success(true)
+                    } catch (_: Throwable) {
+                        try {
+                            appCtx.startActivity(
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:${appCtx.packageName}"),
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                            )
+                            result.success(true)
+                        } catch (_: Throwable) {
+                            result.success(false)
+                        }
+                    }
+                }
+                "openDreamSettings" -> {
+                    val opened = launchFirstAvailableIntent(
+                        appCtx,
+                        Intent(Settings.ACTION_DREAM_SETTINGS),
+                        Intent(Settings.ACTION_DISPLAY_SETTINGS),
+                    )
+                    result.success(opened)
+                }
+                "openDisplaySettings" -> {
+                    val opened = launchFirstAvailableIntent(
+                        appCtx,
+                        Intent(Settings.ACTION_DISPLAY_SETTINGS),
+                        Intent(Settings.ACTION_SETTINGS),
+                    )
+                    result.success(opened)
+                }
+                "requestPinWidget" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        try {
+                            val mgr = AppWidgetManager.getInstance(appCtx)
+                            if (mgr.isRequestPinAppWidgetSupported) {
+                                val ok = mgr.requestPinAppWidget(
+                                    ComponentName(appCtx, PolyAodWidgetProvider::class.java),
+                                    null,
+                                    null,
+                                )
+                                result.success(ok)
+                            } else {
+                                result.success(false)
+                            }
+                        } catch (_: Throwable) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "saveAodImage" -> {
+                    val bytes = call.argument<ByteArray>("bytes")
+                    val fileName = call.argument<String>("fileName")
+                        ?.takeIf { it.isNotBlank() }
+                        ?: "poly_aod_${System.currentTimeMillis()}.png"
+                    if (bytes == null || bytes.isEmpty()) {
+                        result.error("empty_bytes", "Image bytes are empty", null)
+                    } else {
+                        ioExecutor.execute {
+                            try {
+                                val savedUri = savePngToMediaStore(appCtx, bytes, fileName)
+                                mainHandler.post { result.success(savedUri) }
+                            } catch (t: Throwable) {
+                                mainHandler.post {
+                                    result.error("save_failed", t.message ?: "Failed to save image", null)
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        // Proximity sensor EventChannel for pocket / face-down 0% blackout
+        EventChannel(engine.dartExecutor.binaryMessenger, "poly/aod_proximity")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                private var sensorManager: SensorManager? = null
+                private var listener: SensorEventListener? = null
+
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    val appCtx = appContext ?: activity.applicationContext
+                    val sm = appCtx.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+                    val proximity = sm?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
+                    if (sm == null || proximity == null) {
+                        events?.success(false)
+                        return
+                    }
+                    sensorManager = sm
+                    val maxRange = proximity.maximumRange
+                    val threshold = if (maxRange > 0f) min(5.0f, maxRange) else 5.0f
+                    var lastNear: Boolean? = null
+                    val l = object : SensorEventListener {
+                        override fun onSensorChanged(event: SensorEvent?) {
+                            val dist = event?.values?.firstOrNull() ?: return
+                            val isNear = dist >= 0f && dist < threshold
+                            if (lastNear != isNear) {
+                                lastNear = isNear
+                                events?.success(isNear)
+                            }
+                        }
+
+                        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+                    }
+                    listener = l
+                    sm.registerListener(l, proximity, SensorManager.SENSOR_DELAY_NORMAL)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    val l = listener
+                    if (l != null) {
+                        try {
+                            sensorManager?.unregisterListener(l)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    listener = null
+                    sensorManager = null
+                }
+            })
+    }
+
+    private fun syncScreenOffReceiver(appCtx: Context) {
+        val shouldListen = autoScreenOffEnabled || inAodMode
+        if (shouldListen && !receiverRegistered) {
+            try {
+                val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    appCtx.registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                } else {
+                    appCtx.registerReceiver(screenOffReceiver, filter)
+                }
+                receiverRegistered = true
+            } catch (_: Throwable) {
+            }
+        } else if (!shouldListen && receiverRegistered) {
+            try {
+                appCtx.unregisterReceiver(screenOffReceiver)
+            } catch (_: Throwable) {
+            }
+            receiverRegistered = false
+        }
+    }
+
+    private fun isDeviceCharging(context: Context): Boolean {
+        return try {
+            val sticky = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+            plugged != 0
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun launchFirstAvailableIntent(appCtx: Context, vararg intents: Intent): Boolean {
+        for (i in intents) {
+            try {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                appCtx.startActivity(i)
+                return true
+            } catch (_: Throwable) {
+            }
+        }
+        return false
+    }
+
+    @Suppress("DEPRECATION")
+    private fun savePngToMediaStore(appCtx: Context, bytes: ByteArray, fileName: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = appCtx.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Poly Music AOD")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("MediaStore insert returned null")
+            resolver.openOutputStream(uri)?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: throw IllegalStateException("Cannot open MediaStore output stream")
+
+            val done = ContentValues().apply {
+                put(MediaStore.Images.Media.IS_PENDING, 0)
+            }
+            resolver.update(uri, done, null, null)
+            return uri.toString()
+        } else {
+            val picturesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+            val targetDir = File(picturesRoot, "Poly Music AOD")
+            val dir = if (targetDir.exists() || targetDir.mkdirs()) {
+                targetDir
+            } else {
+                File(appCtx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "Poly Music AOD").apply { mkdirs() }
+            }
+            val outFile = File(dir, fileName)
+            FileOutputStream(outFile).use { out ->
+                out.write(bytes)
+                out.flush()
+            }
+            MediaScannerConnection.scanFile(
+                appCtx,
+                arrayOf(outFile.absolutePath),
+                arrayOf("image/png"),
+                null,
+            )
+            return outFile.absolutePath
+        }
+    }
+}
