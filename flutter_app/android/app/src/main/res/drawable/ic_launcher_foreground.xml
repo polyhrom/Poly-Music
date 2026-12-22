@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Five equalizer bars, white fading to lavender. -->
+    <path android:pathData="M34.5,50a3.5,3.5 0,0 1,3.5,3.5v11.0a3.5,3.5 0,0 1,-7,0v-11.0a3.5,3.5 0,0 1,3.5,-3.5zM45.5,38a3.5,3.5 0,0 1,3.5,3.5v27.0a3.5,3.5 0,0 1,-7,0v-27.0a3.5,3.5 0,0 1,3.5,-3.5zM56.5,30a3.5,3.5 0,0 1,3.5,3.5v41.0a3.5,3.5 0,0 1,-7,0v-41.0a3.5,3.5 0,0 1,3.5,-3.5zM67.5,41a3.5,3.5 0,0 1,3.5,3.5v21.0a3.5,3.5 0,0 1,-7,0v-21.0a3.5,3.5 0,0 1,3.5,-3.5zM78.5,47a3.5,3.5 0,0 1,3.5,3.5v9.0a3.5,3.5 0,0 1,-7,0v-9.0a3.5,3.5 0,0 1,3.5,-3.5z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="54" android:startY="30" android:endX="54" android:endY="78">
+                <item android:offset="0" android:color="#FFFFFFFF"/>
+                <item android:offset="1" android:color="#FFCDBFFF"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

@@ -1,0 +1,25 @@
+[package]
+name = "poly_single_exe"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "poly_stub"
+path = "src/stub.rs"
+
+[[bin]]
+name = "poly_packer"
+path = "src/packer.rs"
+
+[dependencies]
+zstd = { version = "0.13", default-features = false }
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]
