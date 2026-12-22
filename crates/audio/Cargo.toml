@@ -1,0 +1,15 @@
+[package]
+name = "polyhrome-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+polyhrome-shared = { path = "../shared" }
+# The playback cache stream-copies provider audio rather than re-encoding it, so the
+# decoder has to handle AAC-in-MP4 (YouTube's `bestaudio`) alongside the default
+# mp3/flac/vorbis/wav set.
+rodio = { version = "0.19", features = ["symphonia-aac", "symphonia-isomp4"] }
+# Used directly for the gapless-free fallback decoder: rodio always probes with
+# `enable_gapless: true`, and symphonia's MP4 reader answers that with a
+# `SeekError` on some YouTube m4a files — which rodio turns into `unreachable!()`.
+symphonia = { version = "0.5", features = ["aac", "isomp4", "mp3"] }
