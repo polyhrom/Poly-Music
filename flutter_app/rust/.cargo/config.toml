@@ -1,0 +1,4 @@
+# Own, stable target dir: the repo-wide one lives in %TEMP% and gets partly wiped,
+# which silently breaks flutter_rust_bridge_codegen (cargo expand).
+[build]
+target-dir = "target"

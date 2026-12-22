@@ -1,0 +1,9 @@
+[package]
+name = "polyhrome-db"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+chrono.workspace = true
+rusqlite = { version = "0.40", features = ["bundled"] }
