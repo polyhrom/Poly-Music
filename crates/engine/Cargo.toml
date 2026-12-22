@@ -1,0 +1,20 @@
+[package]
+name = "polyhrome-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+polyhrome-db = { path = "../db" }
+polyhrome-shared = { path = "../shared" }
+thiserror.workspace = true
+chrono.workspace = true
+serde.workspace = true
+lofty = "0.25.1"
+walkdir = "2.5.0"
+uuid = { version = "1.26.1", features = ["v4"] }
+polyhrome-provider-youtube = { version = "0.1.0", path = "../provider-youtube" }
+polyhrome-provider-soundcloud = { version = "0.1.0", path = "../provider-soundcloud" }
+polyhrome-provider-bandcamp = { path = "../provider-bandcamp" }
+polyhrome-tools = { version = "0.1.0", path = "../tools" }
+rand = "0.8"
+serde_json.workspace = true
