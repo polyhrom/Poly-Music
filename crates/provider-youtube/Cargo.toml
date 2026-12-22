@@ -1,0 +1,17 @@
+[package]
+name = "polyhrome-provider-youtube"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+polyhrome-shared = { path = "../shared" }
+polyhrome-tools = { path = "../tools" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+async-trait = "0.1"
+tokio = { version = "1", features = ["process", "io-util", "rt", "macros", "fs"] }
+lofty = "0.25.1"
+blake3 = "1"
+uuid = { version = "1", features = ["v4"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

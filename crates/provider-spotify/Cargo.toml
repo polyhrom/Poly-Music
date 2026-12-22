@@ -1,0 +1,15 @@
+[package]
+name = "polyhrome-provider-spotify"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+polyhrome-shared = { path = "../shared" }
+serde_json.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+
+[dev-dependencies]
+polyhrome-provider-bandcamp = { path = "../provider-bandcamp" }
+polyhrome-provider-youtube = { path = "../provider-youtube" }
+polyhrome-provider-soundcloud = { path = "../provider-soundcloud" }
