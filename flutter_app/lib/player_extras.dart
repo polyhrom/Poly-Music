@@ -15,6 +15,7 @@ import 'i18n.dart';
 import 'lava_glass.dart' show LavaGlassPalette;
 import 'poly_minimal_icons.dart' show PolyIconKind, PolyMinimalIcon;
 import 'theme.dart' show isDualAccentPreset, isFlowSurfacePreset, isLavaGlassPreset;
+import 'karaoke_text.dart';
 import 'lyric_hit.dart'
     show
         LyricsData,
@@ -1618,6 +1619,7 @@ class _LyricsState extends State<_Lyrics> {
   Widget _buildSyncedCueText(
     ThemeData t,
     String rawText, {
+    required int index,
     required bool active,
     required bool passed,
     required double? syncFontSize,
@@ -1638,13 +1640,26 @@ class _LyricsState extends State<_Lyrics> {
       );
     }
 
+    Widget highlight(String text, {required TextStyle style}) {
+      final child = Text(text, style: style);
+      if (!active) return child;
+      return KaraokeText(
+        player: audio.player,
+        lines: _data!.synced,
+        index: index,
+        offsetSec: _offsetSec,
+        tempo: _tempo,
+        child: child,
+      );
+    }
+
     final subLines = trimmed
         .split('\n')
         .map((s) => s.trim())
         .where((s) => s.isNotEmpty)
         .toList();
     if (subLines.length <= 1) {
-      return Text(
+      return highlight(
         subLines.first,
         style: t.textTheme.titleLarge!.copyWith(
           fontSize: syncFontSize,
@@ -1663,7 +1678,7 @@ class _LyricsState extends State<_Lyrics> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
+        highlight(
           subLines.first,
           style: t.textTheme.titleLarge!.copyWith(
             fontSize: syncFontSize,
@@ -1675,7 +1690,7 @@ class _LyricsState extends State<_Lyrics> {
         for (final sub in subLines.skip(1))
           Padding(
             padding: const EdgeInsets.only(top: 3),
-            child: Text(
+            child: highlight(
               sub,
               style: t.textTheme.titleMedium!.copyWith(
                 fontSize: subFontSize,
@@ -1775,6 +1790,7 @@ class _LyricsState extends State<_Lyrics> {
                     child: _buildSyncedCueText(
                       t,
                       l.synced[i].text,
+                      index: i,
                       active: active,
                       passed: passed,
                       syncFontSize: syncFontSize,

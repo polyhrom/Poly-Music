@@ -7,6 +7,9 @@ edition = "2021"
 crate-type = ["cdylib", "staticlib"]
 
 [dependencies]
+tinyasr = { path = "vendor/tinyasr" }
+flate2 = "1"
+symphonia = { version = "0.5", features = ["aac", "isomp4", "mp3"] }
 flutter_rust_bridge = "=2.11.1"
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time", "fs"] }
@@ -40,3 +43,6 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 debug = false
+
+[profile.dev.package.tinyasr]
+opt-level = 3

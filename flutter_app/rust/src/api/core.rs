@@ -1407,6 +1407,14 @@ async fn aac_layout(playlist_url: &str, init: &str, segments: &[String]) -> Opti
     Some(l)
 }
 
+fn cache_candidate(range: Option<&str>) -> bool {
+    range.is_none_or(|r| {
+        r.trim().strip_prefix("bytes=0-").is_some_and(|end| {
+            end.is_empty() || end.parse::<u64>().is_ok()
+        })
+    })
+}
+
 /// `bytes=a-` / `bytes=a-b` → (a, b inclusive), clamped to `total`. None = unsatisfiable.
 fn byte_range(range: Option<&str>, total: u64) -> Option<(u64, u64)> {
     let last = total.checked_sub(1)?;
@@ -1715,6 +1723,29 @@ async fn serve(mut sock: TcpStream) -> anyhow::Result<()> {
         sock.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
         return Ok(());
     }
+    if route == "asr" {
+        // Never start a second stream for recognition. A playing track can
+        // become available once Tee has atomically committed the entire file.
+        let path = if source == "local" {
+            local_imported_path(&id).await
+        } else {
+            offline_file(&source, &id).or_else(|| cache_file(&source, &id))
+        };
+        let (status, body) = match path {
+            None => ("404 Not Found", String::new()),
+            Some(_) if head_only => ("204 No Content", String::new()),
+            Some(path) => match crate::asr::transcribe(&path).await {
+                Some(json) => ("200 OK", json),
+                None => ("422 Unprocessable Content", String::new()),
+            },
+        };
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        sock.write_all(response.as_bytes()).await?;
+        return Ok(());
+    }
     if route == "l" {
         let gain = loudness_gain_for(&source, &id).await;
         let body = match gain {
@@ -1838,9 +1869,9 @@ async fn serve(mut sock: TcpStream) -> anyhow::Result<()> {
         touch(&file);
         return serve_file(sock, &file, range.as_deref(), head_only).await;
     }
-    // Only a GET request for the whole file from byte 0 can fill the cache.
-    let whole = !head_only && range.as_deref().is_none_or(|r| r.trim() == "bytes=0-");
-    let tee = if whole && !no_cache { Tee::open(&source, &id) } else { None };
+    // AVPlayer can specify the last byte even when requesting the whole song.
+    // Each transport checks the actual total before committing the temp file.
+    let tee = if !head_only && !no_cache && cache_candidate(range.as_deref()) { Tee::open(&source, &id) } else { None };
     let orig_source = source.clone();
     let orig_id = id.clone();
     // The cache keeps the original key: next time it plays from disk under it.
@@ -2421,7 +2452,8 @@ where
         }
     };
     let mut pos = start;
-    let mut end = want_end; // known after the first piece
+    let mut end = want_end;
+    let mut file_size = None; // A bounded range can end before EOF.
     let mut head_sent = false;
     let mut fails = 0u32;
     let mut total_retries = 0u32;
@@ -2433,6 +2465,7 @@ where
                 if start < total {
                     let last = want_end.map_or(max_last, |w| w.min(max_last));
                     if let Some(len) = last.checked_sub(start).and_then(|d| d.checked_add(1)) {
+                        file_size = Some(total);
                         end = Some(last);
                         let head = if range.is_some() {
                             format!("HTTP/1.1 206 Partial Content\r\nContent-Type: {ctype}\r\nContent-Length: {len}\r\nContent-Range: bytes {start}-{last}/{total}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n")
@@ -2801,6 +2834,7 @@ where
                 }
                 continue;
             };
+            file_size = Some(total);
             end = Some(last);
             sock.write_all(head.as_bytes()).await?;
             head_sent = true;
@@ -2912,7 +2946,7 @@ where
         return fallback_fn(sock, tee, err_code, err_detail).await;
     }
     if let Some(t) = tee.take() {
-        t.finish(start == 0 && head_sent && end.is_some_and(|e| e.checked_add(1) == Some(pos)));
+        t.finish(start == 0 && head_sent && file_size == Some(pos));
     }
     Ok(())
 }
@@ -4886,6 +4920,41 @@ mod dpi_fallback_tests {
         select_substitute_from_candidates, serve, serve_bytes, serve_chunked_inner, subst_get,
         write_proxy_error, Resolved, Track, META, PROXY_TOKEN,
     };
+
+    #[test]
+    fn bounded_ranges_only_cache_complete_tracks_for_lyrics() {
+        assert!(!super::cache_candidate(Some("bytes=2-")));
+        assert!(super::cache_candidate(Some("bytes=0-")));
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let id = "lyrics_range_test";
+            super::chunk0_put(format!("youtube:{id}"), 6, "audio/mp4".into(), b"abcdef".to_vec());
+            for (range, complete) in [("bytes=0-1", false), ("bytes=0-5", true)] {
+                assert!(super::cache_candidate(Some(range)));
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+                let (sock, _) = listener.accept().await.unwrap();
+                let dst = std::env::temp_dir().join(format!("{id}-{}", listener.local_addr().unwrap().port()));
+                let tmp = dst.with_extension("part");
+                let tee = super::Tee {
+                    file: Some(std::fs::File::create_new(&tmp).unwrap()),
+                    tmp,
+                    dst: dst.clone(),
+                };
+                let timeout = Duration::from_secs(1);
+                serve_chunked_inner(
+                    sock, "youtube", id, "youtube", id, Some(range), Some(tee), false,
+                    timeout, timeout, timeout, timeout,
+                    |_| async { Err("cached".to_string()) },
+                    |_, _, _, _| async { panic!("unexpected fallback") },
+                ).await.unwrap();
+                assert_eq!(dst.exists(), complete);
+                if complete {
+                    assert_eq!(std::fs::read(&dst).unwrap(), b"abcdef");
+                    std::fs::remove_file(dst).unwrap();
+                }
+            }
+        });
+    }
 
     #[test]
     fn remembers_meta_and_decodes_query_without_clobbering_duration() {

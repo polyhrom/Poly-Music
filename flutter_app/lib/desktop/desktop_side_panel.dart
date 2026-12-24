@@ -19,6 +19,7 @@ import '../audio.dart' show PolyAudioHandler;
 import '../i18n.dart' show decimal, tr;
 import '../lava_glass.dart';
 import '../theme.dart' show isDualAccentPreset, isLavaGlassPreset, themePreset;
+import '../karaoke_text.dart';
 import '../lyric_hit.dart'
     show
         LyricsData,
@@ -1601,9 +1602,9 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
       _scrollCtrl.animateTo(
         target,
         duration: Duration(
-          milliseconds: isReducedMotion ? 130 : (widget.stage ? 300 : 240),
+          milliseconds: isReducedMotion ? 130 : (widget.stage ? 460 : 360),
         ),
-        curve: Curves.easeOutCubic,
+        curve: isReducedMotion ? Curves.easeOutCubic : Curves.easeInOutSine,
       );
     }
   }
@@ -2039,6 +2040,7 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
     BuildContext context,
     ThemeData theme,
     String rawText, {
+    required int index,
     required bool active,
     required bool passed,
     required bool hovered,
@@ -2055,12 +2057,14 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
               ? (widget.immersive ? 0.34 : 0.32)
               : (widget.immersive ? 0.50 : 0.52));
     }
-    final color = active ? baseColor : baseColor.withValues(alpha: inactiveAlpha);
+    final fade = widget.stage && isSmoothMotion &&
+        !MediaQuery.disableAnimationsOf(context);
+    final color = active || fade ? baseColor : baseColor.withValues(alpha: inactiveAlpha);
     final fontSize = widget.stage
         ? 22.0
         : (widget.immersive ? 24.0 : 18.0);
     final trimmed = rawText.trim();
-    return trimmed.isEmpty
+    final content = trimmed.isEmpty
         ? Text(
             '♪',
             style: TextStyle(
@@ -2072,12 +2076,20 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
         : _buildMultiSubLines(
             context,
             trimmed,
+            index: index,
             fontSize: fontSize,
             color: color,
             active: active,
-            inactiveAlpha: inactiveAlpha,
+            inactiveAlpha: fade ? 1.0 : inactiveAlpha,
             baseColor: baseColor,
           );
+    if (!fade) return content;
+    return AnimatedOpacity(
+      opacity: active ? 1.0 : inactiveAlpha,
+      duration: const Duration(milliseconds: 260),
+      curve: Curves.easeInOutSine,
+      child: content,
+    );
   }
 
   Widget _buildMultiSubLines(
@@ -2085,10 +2097,26 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
     String trimmed, {
     required double fontSize,
     required Color color,
+    required int index,
     required bool active,
     required double inactiveAlpha,
     required Color baseColor,
   }) {
+    Widget highlight(String text, {required TextStyle style}) {
+      final child = Text(text, style: style);
+      if (!active) return child;
+      return KaraokeText(
+        player: audio.player,
+        lines: _data!.synced,
+        index: index,
+        offsetSec: _offsetSec,
+        tempo: _tempo,
+        leadSec: 0.22,
+        smooth: isSmoothMotion && !MediaQuery.disableAnimationsOf(context),
+        child: child,
+      );
+    }
+
     final subLines = trimmed
         .split('\n')
         .map((s) => s.trim())
@@ -2119,18 +2147,18 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
         return AnimatedScale(
           scale: active ? 1.05 : 1.0,
           alignment: Alignment.centerLeft,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOutCubic,
-          child: Text(subLines.first, style: style),
+          duration: const Duration(milliseconds: 360),
+          curve: Curves.easeInOutSine,
+          child: highlight(subLines.first, style: style),
         );
       }
-      return Text(subLines.first, style: style);
+      return highlight(subLines.first, style: style);
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(
+        highlight(
           subLines.first,
           style: TextStyle(
             fontSize: fontSize,
@@ -2143,7 +2171,7 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
         for (final sub in subLines.skip(1))
           Padding(
             padding: const EdgeInsets.only(top: 3),
-            child: Text(
+            child: highlight(
               sub,
               style: TextStyle(
                 fontSize: fontSize * 0.78,
@@ -2438,6 +2466,7 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
                       context,
                       theme,
                       l.synced[i].text,
+                      index: i,
                       active: cur >= 0 &&
                           (i == cur ||
                               (l.synced[i].timeSec - curTime).abs() <= 0.04),

@@ -113,3 +113,13 @@ flutter test --no-pub
 **Copyright © 2025–2026 Polyhrom. All Rights Reserved.**
 
 Исходный код открыт **только для просмотра, аудита безопасности и личной проверки**. Копирование, распространение, ребрендинг, публикация сторонних сборок и коммерческое использование без письменного разрешения автора запрещены. Полный текст: [LICENSE](LICENSE).
+
+### TinyASR
+
+Automatic lyric timing uses the TinyASR music decoder and en-ru-uk / Silero models from
+[mokaGram](https://github.com/mokagram/mokagram/tree/ab8706b744/Telegram/ThirdParty/tinyasr).
+Based on mokaGram by @ecronx (https://t.me/ecronx). https://github.com/mokagram/mokagram
+
+The vendored Rust crate retains its [GPL-3.0-or-later license](flutter_app/rust/vendor/tinyasr/LICENSE)
+and [notice](flutter_app/rust/vendor/tinyasr/MOKAGRAM_NOTICE.md). The standalone release
+profile was removed. Poly Music adds local decoding and alignment for untimed lyrics.

@@ -44,6 +44,7 @@ import 'i18n.dart';
 import 'import_page.dart';
 import 'lava_glass.dart';
 import 'library_page.dart';
+import 'karaoke_text.dart';
 import 'lyric_hit.dart';
 import 'maintenance.dart';
 import 'marquee.dart';
@@ -1958,6 +1959,16 @@ class _CockpitPlayerDockState extends State<_CockpitPlayerDock> {
           for (final part in l.synced[k].text.split('\n'))
             if (part.trim().isNotEmpty) part.trim(),
       ];
+      Widget highlight(Text child) => cur < 0 || activeSubLines.isEmpty
+          ? child
+          : KaraokeText(
+              player: audio.player,
+              lines: l.synced,
+              index: activeIdx,
+              offsetSec: _lyricsOffsetSec,
+              tempo: _lyricsTempo,
+              child: child,
+            );
       final prevText = groupStart > 0 ? _flattenNeighborCue(l.synced[groupStart - 1].text) : '';
       final primaryActive = activeSubLines.isEmpty ? '♪' : activeSubLines.first;
       final secondaryActive =
@@ -1999,7 +2010,7 @@ class _CockpitPlayerDockState extends State<_CockpitPlayerDock> {
                             ),
                           ),
                         ),
-                      Text(
+                      highlight(Text(
                         primaryActive,
                         maxLines: secondaryActive.isNotEmpty ? 2 : 3,
                         overflow: TextOverflow.ellipsis,
@@ -2009,11 +2020,11 @@ class _CockpitPlayerDockState extends State<_CockpitPlayerDock> {
                           height: 1.22,
                           color: cs.onSurface,
                         ),
-                      ),
+                      )),
                       if (secondaryActive.isNotEmpty)
                         Padding(
                           padding: const EdgeInsets.only(top: 2),
-                          child: Text(
+                          child: highlight(Text(
                             secondaryActive,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -2023,7 +2034,7 @@ class _CockpitPlayerDockState extends State<_CockpitPlayerDock> {
                               height: 1.20,
                               color: cs.onSurfaceVariant.withValues(alpha: 0.88),
                             ),
-                          ),
+                          )),
                         ),
                       if (showNeighbors && nextText.isNotEmpty)
                         Padding(

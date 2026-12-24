@@ -1,6 +1,6 @@
 // «Похоже, это строчка из…» & unified lyrics lookup:
 // - Native sidecar `.lrc` parser (`[mm:ss.xx]`, `[mm:ss:xx]`, `[hh:mm:ss.xx]`, `[mm.ss.xx]`,
-//   `[offset:+/-ms]`, `<mm:ss.xx>` karaoke tag stripping, untimed interlude interpolation,
+//   `[offset:+/-ms]`, `<mm:ss.xx>` karaoke timing, untimed interlude interpolation,
 //   and `<= 40ms` `\n` dual-line merging)
 // - Variant A Client-First multi-provider waterfall on native devices (`client_lyrics_resolver.dart`:
 //   LRCLIB + Musixmatch + YouTube Music MPLY + NetEase + Genius + local Rust FFI) with
@@ -16,6 +16,8 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 
 import 'api.dart';
+import 'lyric_timing.dart';
+import 'package:flutter/widgets.dart' show StringCharacters;
 import 'client_catalog_utils.dart'
     show CatalogSpeedHint, detectSpeedInText, extractExplicitSpeedMultiplier;
 import 'client_lyrics_resolver.dart'
@@ -24,6 +26,7 @@ import 'client_lyrics_resolver.dart'
         peekClientLyricsPoolCount,
         resolveLyricsLocally;
 import 'i18n.dart';
+import 'tinyasr_lyrics.dart' show requestTinyAsr;
 import 'smart_wave.dart' show trackFromServerJson;
 import 'src/rust/api/core.dart';
 import 'src/rust/api/library.dart' show LyricLine, SongLyrics, getSetting, lyrics, setSetting;
@@ -105,10 +108,7 @@ class LyricsData extends SongLyrics {
     final rawLines = <LyricLine>[
       for (final item in syncedRaw)
         if (item is Map)
-          LyricLine(
-            timeSec: (item['time_sec'] as num?)?.toDouble() ?? 0.0,
-            text: (item['text'] as String?) ?? '',
-          ),
+          TimedLyricLine.fromJson(item),
     ];
     final mergedSynced = mergeNearbyLyricsLines(rawLines);
     final rawDur = (raw['duration'] as num?)?.toDouble();
@@ -391,13 +391,13 @@ int findActiveLyricIndex(
 
 // ───────────────────────── Smart duration & speed alignment
 
-List<LyricLine> _scaleLyricLines(List<LyricLine> lines, double ratio) => <LyricLine>[
-      for (final line in lines)
-        LyricLine(
-          timeSec: ((line.timeSec * ratio) * 100.0).round() / 100.0,
-          text: line.text,
-        ),
-    ];
+List<LyricLine> _scaleLyricLines(List<LyricLine> lines, double ratio) =>
+    lines.map((line) {
+      final start = (line.timeSec * ratio * 100).round() / 100;
+      return line is TimedLyricLine
+          ? line.scaled(ratio, start)
+          : LyricLine(timeSec: start, text: line.text);
+    }).toList();
 
 /// Aligns or validates [raw] synced cues against [t]'s duration (or live [actualDurationSec])
 /// and speed-variant hints:
@@ -503,7 +503,7 @@ bool realignCachedLyricsWithDuration(
   final pair = entry?.value;
   if (entry == null || pair == null) return false;
   final cur = pair.$1;
-  if (cur.synced.isEmpty || cur.speedScaled) return false;
+  if (entry.autoTimed || cur.synced.isEmpty || cur.speedScaled) return false;
   final hay = '${t.title} ${t.artist}';
   if (detectSpeedInText(hay) == CatalogSpeedHint.none) return false;
 
@@ -514,6 +514,7 @@ bool realignCachedLyricsWithDuration(
   );
   if (next == cur || !next.speedScaled) return false;
   _putLyricsCache(key, (next, pair.$2), entry.alt);
+  unawaited(_addAutoTiming(t, _lyricsMemCache[key]!));
   if (notify) {
     lyricsRevision.value++;
   }
@@ -638,12 +639,16 @@ List<LyricLine> mergeNearbyLyricsLines(List<LyricLine> lines) {
           combined.add(p);
         }
       }
-      merged[merged.length - 1] = LyricLine(
-        timeSec: prev.timeSec,
-        text: combined.join('\n'),
-      );
+      final marks = {
+        if (prev is TimedLyricLine) ...prev.marks,
+        if (item is TimedLyricLine) ...item.marks,
+      };
+      final joined = combined.join('\n');
+      merged[merged.length - 1] = marks.isEmpty
+          ? LyricLine(timeSec: prev.timeSec, text: joined)
+          : TimedLyricLine(prev.timeSec, joined, marks);
     } else {
-      merged.add(LyricLine(timeSec: item.timeSec, text: text));
+      merged.add(item.text == text ? item : LyricLine(timeSec: item.timeSec, text: text));
     }
   }
   return merged;
@@ -652,11 +657,12 @@ List<LyricLine> mergeNearbyLyricsLines(List<LyricLine> lines) {
 class _ParsedRawRow {
   final List<double>? stamps;
   final String text;
-  _ParsedRawRow(this.stamps, this.text);
+  final List<LyricMark> marks;
+  _ParsedRawRow(this.stamps, this.text, [this.marks = const []]);
 }
 
 /// Parses an `.lrc` document (supporting `[mm:ss.xx]`, `[mm:ss:xx]`, `[hh:mm:ss.xx]`,
-/// `[mm.ss.xx]`, `[offset:+/-ms]`, `<mm:ss.xx>` karaoke tag stripping, untimed interlude
+/// `[mm.ss.xx]`, `[offset:+/-ms]`, `<mm:ss.xx>` karaoke timing, untimed interlude
 /// interpolation, and `<= 40ms` `\n` dual-line merging).
 LyricsData? parseLrcContent(String src, {double? trackDurationSec}) {
   final normalized = src.replaceAll('\uFEFF', '').replaceAll('\r\n', '\n').replaceAll('\r', '\n');
@@ -719,7 +725,16 @@ LyricsData? parseLrcContent(String src, {double? trackDurationSec}) {
 
     if (stamps.isNotEmpty) {
       timedCount += stamps.length;
-      rows.add(_ParsedRawRow(stamps, cleaned));
+      final marks = <LyricMark>[];
+      for (final tag in _inlineWordTagRe.allMatches(rest)) {
+        final seconds = _parseLrcStamp(rest.substring(tag.start + 1, tag.end - 1));
+        if (seconds == null) continue;
+        final prefix = _cleanLyricText(rest.substring(0, tag.start));
+        var offset = prefix.characters.length;
+        if (cleaned.startsWith(' ', prefix.length)) offset++;
+        marks.add((offset: offset, seconds: seconds));
+      }
+      rows.add(_ParsedRawRow(stamps, cleaned, marks));
     } else if (cleaned.isNotEmpty) {
       rows.add(_ParsedRawRow(null, cleaned));
     }
@@ -747,7 +762,18 @@ LyricsData? parseLrcContent(String src, {double? trackDurationSec}) {
     final r = rows[i];
     if (r.stamps != null) {
       for (final st in r.stamps!) {
-        rawCues.add(LyricLine(timeSec: adjustTs(st), text: r.text));
+        final start = adjustTs(st);
+        if (r.marks.isEmpty) {
+          rawCues.add(LyricLine(timeSec: start, text: r.text));
+        } else {
+          final shift = st - r.stamps!.first;
+          rawCues.add(TimedLyricLine(start, r.text, {
+            r.text: [
+              for (final m in r.marks)
+                (offset: m.offset, seconds: adjustTs(m.seconds + shift)),
+            ],
+          }));
+        }
       }
       i++;
       continue;
@@ -857,7 +883,9 @@ class _LyricsCacheItem {
   final (LyricsData, String?)? value;
   final int storedAtMs;
   final int alt;
-  const _LyricsCacheItem(this.value, this.storedAtMs, this.alt);
+  bool timingStarted = false;
+  bool autoTimed = false;
+  _LyricsCacheItem(this.value, this.storedAtMs, this.alt);
 }
 
 const _maxLyricsMemCache = 128;
@@ -879,6 +907,37 @@ void _putLyricsCache(String key, (LyricsData, String?)? value, int alt) {
     DateTime.now().millisecondsSinceEpoch,
     alt,
   );
+}
+
+// Keep the plain result visible while the local recognizer runs. A refresh,
+// provider change or eviction invalidates the job, even for the same track.
+Future<void> _addAutoTiming(Track t, _LyricsCacheItem entry) async {
+  final pair = entry.value;
+  if (kIsWeb || entry.timingStarted || pair == null) return;
+  final data = pair.$1;
+  if (data.instrumental || data.isEmpty || entry.autoTimed) return;
+  if (data.synced.isNotEmpty && data.synced.every((line) =>
+      line.text.split('\n').every((part) => part.trim().isEmpty ||
+          (line is TimedLyricLine && (line.marks[part]?.isNotEmpty ?? false))))) {
+    return;
+  }
+  final key = lyricsTrackKey(t);
+  bool current() => identical(_lyricsMemCache[key], entry);
+  entry.timingStarted = true;
+  try {
+    final lines = await requestTinyAsr(t.url, data.plain, data.synced, current);
+    if (lines == null) {
+      entry.timingStarted = false;
+      return;
+    }
+    if (!current() || lines.isEmpty) return;
+    final timed = data.copyWith(synced: lines, aligned: true);
+    _putLyricsCache(key, (timed, pair.$2), entry.alt);
+    _lyricsMemCache[key]!.autoTimed = true;
+    lyricsRevision.value++;
+  } catch (_) {
+    entry.timingStarted = false;
+  }
 }
 
 /// Synchronous cache read for [t] so `_CockpitPlayerDockState` and `_LyricsState`
@@ -945,6 +1004,7 @@ Future<(LyricsData, String?)?> cycleTrackLyricsProvider(
       : nextAlt;
   if (res != null && _lyricsMemCache[trackKey]?.alt != effectiveAlt) {
     _putLyricsCache(trackKey, res, effectiveAlt);
+    unawaited(_addAutoTiming(t, _lyricsMemCache[trackKey]!));
   }
 
   final switchedContent = res != null &&
@@ -1149,6 +1209,7 @@ Future<(LyricsData, String?)?> fetchLyricsWithFallback(
         // Promote to MRU end.
         _lyricsMemCache.remove(trackKey);
         _lyricsMemCache[trackKey] = cached;
+        unawaited(_addAutoTiming(t, cached));
         return Future.value(cached.value);
       }
       _lyricsMemCache.remove(trackKey);
@@ -1171,6 +1232,7 @@ Future<(LyricsData, String?)?> fetchLyricsWithFallback(
       // On manual refresh/alt switch, keep existing good lyrics in cache if the alternate slot was empty.
       if (res != null || prev == null) {
         _putLyricsCache(trackKey, res, normalizedAlt);
+        unawaited(_addAutoTiming(t, _lyricsMemCache[trackKey]!));
         if (res != prev) {
           lyricsRevision.value++;
         }

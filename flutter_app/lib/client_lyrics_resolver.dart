@@ -22,6 +22,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
 import 'client_catalog_utils.dart';
+import 'lyric_timing.dart' show lyricLineJson;
 import 'lyric_hit.dart'
     show
         LyricsData,
@@ -153,7 +154,7 @@ Future<File?> _diskCacheFile() async {
 Map<String, dynamic> _serializeLyrics(LyricsData d) => {
       'plain': d.plain,
       'synced': [
-        for (final l in d.synced) {'time_sec': l.timeSec, 'text': l.text},
+        for (final l in d.synced) lyricLineJson(l),
       ],
       'instrumental': d.instrumental,
       if (d.duration != null) 'duration': d.duration,

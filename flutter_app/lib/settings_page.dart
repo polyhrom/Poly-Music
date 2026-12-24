@@ -1,4 +1,5 @@
 // Настройки: M3 Expressive grouped settings with dedicated folder subpages.
+import 'package:url_launcher/url_launcher.dart' show launchUrl;
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
@@ -3474,6 +3475,17 @@ class _SettingsPageState extends State<SettingsPage> {
                   },
                 ),
               ),
+            ),
+          ],
+          if (!kIsWeb) ...[
+            settingsDivider(cs),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              leading: const SettingsIcon(Icons.lyrics_outlined),
+              title: const Text('TinyASR · GPL-3.0-or-later'),
+              subtitle: const Text('Based on mokaGram by @ecronx (https://t.me/ecronx). '
+                  'https://github.com/mokagram/mokagram'),
+              onTap: () => launchUrl(Uri.parse('https://github.com/mokagram/mokagram')),
             ),
           ],
           if (canOpenYearReview()) ...[
