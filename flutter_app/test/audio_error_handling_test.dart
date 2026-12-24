@@ -1,16 +1,30 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:just_audio_platform_interface/just_audio_platform_interface.dart' as platform;
 import 'package:poly_music/audio.dart';
 import 'package:poly_music/desktop/win_just_audio.dart'
-    show WinAudioBridge, WinAudioDeckSnapshot, registerWindowsJustAudio;
+    show WindowsRustJustAudioPlatform, WinAudioBridge, WinAudioDeckSnapshot, registerWindowsJustAudio;
 import 'package:poly_music/src/rust/api/core.dart' show Track;
 import 'package:poly_music/src/rust/frb_generated.dart' show RustLib;
 import 'package:poly_music/web_core.dart' show WebRustCore;
+
+class _RecordingAudioPlatform extends WindowsRustJustAudioPlatform {
+  _RecordingAudioPlatform() : super(dryRun: true);
+
+  final requests = <platform.InitRequest>[];
+
+  @override
+  Future<platform.AudioPlayerPlatform> init(platform.InitRequest request) {
+    requests.add(request);
+    return super.init(request);
+  }
+}
 
 class _RealLoopbackHttpOverrides extends HttpOverrides {}
 
@@ -424,6 +438,26 @@ void main() {
   group('PolyAudioHandler live error stream suppression & retry', () {
     setUpAll(() {
       RustLib.initMock(api: _FakeErrCore());
+    });
+
+    test('macOS starts playback without registering Android effects', () async {
+      final original = platform.JustAudioPlatform.instance;
+      final backend = _RecordingAudioPlatform();
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      platform.JustAudioPlatform.instance = backend;
+      addTearDown(() {
+        debugDefaultTargetPlatformOverride = null;
+        platform.JustAudioPlatform.instance = original;
+      });
+      final handler = PolyAudioHandler();
+      addTearDown(handler.stop);
+
+      await handler.playList([_t(0)], 0);
+      expect(backend.requests, isNotEmpty);
+      for (final request in backend.requests) {
+        expect(request.androidAudioEffects, isEmpty);
+      }
+      expect(handler.player.playing, isTrue);
     });
 
     test('ignores benign interrupted errors on active deck without skipping or pausing', () async {

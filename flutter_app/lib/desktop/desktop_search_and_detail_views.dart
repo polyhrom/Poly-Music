@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import '../poly_liquid_loader.dart' show PolyLiquidLoader;
 
@@ -69,7 +70,7 @@ import '../src/rust/api/library.dart'
         searchHistory;
 import '../sync.dart' show scheduleSync, syncVersion, toggleArtistFollowWithServer;
 import '../ws_client.dart' show WsClient;
-import 'desktop_motion.dart' show DesktopCascadeItem;
+import 'desktop_motion.dart' show DesktopCarousel, DesktopCascadeItem;
 import 'desktop_theme_tokens.dart';
 
 PolyAudioHandler? _safeAudio() {
@@ -672,11 +673,12 @@ class _DesktopSearchViewState extends State<DesktopSearchView>
                 ),
               ),
               const SizedBox(height: 6),
-              SizedBox(
+              DesktopCarousel(
                 height: 102 + MediaQuery.textScalerOf(context).scale(24),
                 child: ListView.separated(
                   padding: const EdgeInsets.fromLTRB(3, 4, 3, 4),
                   scrollDirection: Axis.horizontal,
+                  dragStartBehavior: DragStartBehavior.down,
                   itemCount: _activeFriends.length,
                   separatorBuilder: (_, _) => const SizedBox(width: 14),
                   itemBuilder: (context, i) => _FriendListeningTile(
@@ -1865,11 +1867,12 @@ class _DesktopArtistViewState extends State<DesktopArtistView>
             ],
           ),
           const SizedBox(height: 10),
-          SizedBox(
+          DesktopCarousel(
             height: 214,
             child: ListView.separated(
               controller: _albumsScrollCtrl,
               scrollDirection: Axis.horizontal,
+              dragStartBehavior: DragStartBehavior.down,
               itemCount: _albums.length,
               separatorBuilder: (_, _) => const SizedBox(width: 14),
               itemBuilder: (context, idx) {

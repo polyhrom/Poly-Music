@@ -5,7 +5,7 @@ import 'dart:ui' show lerpDouble;
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart'
     show TargetPlatform, defaultTargetPlatform, kIsWeb;
-import 'package:flutter/gestures.dart' show DragStartBehavior;
+import 'package:flutter/gestures.dart' show DragStartBehavior, PointerDeviceKind;
 import 'package:flutter/material.dart';
 import '../poly_liquid_loader.dart' show PolyLiquidLoader;
 import 'package:flutter/services.dart';
@@ -112,6 +112,43 @@ Future<void> showDesktopTogetherDialog(BuildContext context) {
         },
       ),
     ),
+  );
+}
+
+/// Child horizontal scrollables win the gesture arena before this detector.
+class DesktopPanelSwipe extends StatefulWidget {
+  const DesktopPanelSwipe({super.key, required this.nav, required this.child});
+
+  final DesktopNavController nav;
+  final Widget child;
+
+  @override
+  State<DesktopPanelSwipe> createState() => _DesktopPanelSwipeState();
+}
+
+class _DesktopPanelSwipeState extends State<DesktopPanelSwipe> {
+  double _distance = 0;
+
+  void _finish(DragEndDetails details) {
+    final nav = widget.nav;
+    if (_distance < 72 || !nav.rightSideEnabled) return;
+    if (nav.tab == DesktopNavTab.player) {
+      if (!nav.playerSideOpen) nav.togglePlayerSide();
+    } else if (nav.sideMode == DesktopSideMode.none) {
+      nav.toggleSide(nav.lastOpenSideMode);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    behavior: HitTestBehavior.translucent,
+    supportedDevices: const {PointerDeviceKind.trackpad, PointerDeviceKind.touch},
+    excludeFromSemantics: true,
+    dragStartBehavior: DragStartBehavior.down,
+    onHorizontalDragStart: (_) => _distance = 0,
+    onHorizontalDragUpdate: (details) => _distance -= details.delta.dx,
+    onHorizontalDragEnd: _finish,
+    child: widget.child,
   );
 }
 
@@ -1702,10 +1739,13 @@ class _DesktopShellState extends State<DesktopShell> {
                                   ),
                                   Expanded(
                                     child: RepaintBoundary(
-                                      child: _buildMainPane(
-                                        context,
-                                        glass: glass,
-                                        lava: lava,
+                                      child: DesktopPanelSwipe(
+                                        nav: _nav,
+                                        child: _buildMainPane(
+                                          context,
+                                          glass: glass,
+                                          lava: lava,
+                                        ),
                                       ),
                                     ),
                                   ),

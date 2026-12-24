@@ -1167,15 +1167,18 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   int get globalIndex => windowStart + (_currentIdx ?? 0);
   List<Track> get queueFromWindow => [...tracks, ..._pending];
 
+  // The macOS player does not implement the Android effect channels.
+  bool get _isMacPlayer => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  bool get _useDeckEffects => !kIsWeb && !_isMacPlayer;
   final List<AndroidEqualizer> _eqs = [AndroidEqualizer(), AndroidEqualizer()];
   final List<AndroidLoudnessEnhancer> _louds = [AndroidLoudnessEnhancer(), AndroidLoudnessEnhancer()];
   late final List<AudioPlayer> _decks = [
     AudioPlayer(
-      audioPipeline: AudioPipeline(androidAudioEffects: [_eqs[0], _louds[0]]),
+      audioPipeline: !_useDeckEffects ? null : AudioPipeline(androidAudioEffects: [_eqs[0], _louds[0]]),
       maxSkipsOnError: 0,
     ),
     AudioPlayer(
-      audioPipeline: AudioPipeline(androidAudioEffects: [_eqs[1], _louds[1]]),
+      audioPipeline: !_useDeckEffects ? null : AudioPipeline(androidAudioEffects: [_eqs[1], _louds[1]]),
       maxSkipsOnError: 0,
     ),
   ];
@@ -1517,7 +1520,7 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   Future<AndroidEqualizerParameters?> peekEqualizerParameters({
     Duration timeout = const Duration(milliseconds: 180),
   }) async {
-    if (kIsWeb) return null;
+    if (!_useDeckEffects) return null;
     final deck = _activeDeck;
     if (_cachedEqParams[deck] != null) return _cachedEqParams[deck];
     try {
@@ -1779,7 +1782,7 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     try {
       await _decks[deckIdx].setVolume(lin.clamp(0.0, 1.0));
     } catch (_) {}
-    if (fadeOnly || kIsWeb) return;
+    if (fadeOnly || !_useDeckEffects) return;
     final boostDb = (normLoudness && t != null && userFactor > 0.0)
         ? _targetGainDbFor(t).clamp(0.0, 6.0)
         : 0.0;
@@ -2238,7 +2241,7 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   Future<void> applyEffectiveEqForTrack(Track? track, {int? deckIdx}) async {
-    if (kIsWeb) return;
+    if (!_useDeckEffects) return;
     final targetDeck = deckIdx ?? _activeDeck;
     if (targetDeck < 0 || targetDeck >= _eqs.length) return;
     final eq = _eqs[targetDeck];
@@ -2270,7 +2273,7 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     List<double> gains, {
     AndroidEqualizerParameters? preloadedParams,
   }) {
-    if (kIsWeb || deckIdx < 0 || deckIdx >= _eqs.length) {
+    if (!_useDeckEffects || deckIdx < 0 || deckIdx >= _eqs.length) {
       return Future<void>.value();
     }
     final seq = ++_eqDeckSeq[deckIdx];
@@ -2345,7 +2348,7 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   void _hookPrimaryEqSync() {
-    if (kIsWeb || _eqPrimaryHooked) return;
+    if (!_useDeckEffects || _eqPrimaryHooked) return;
     _eqPrimaryHooked = true;
     _eqs[0].parameters.then((params) async {
       _cachedEqParams[0] = params;
@@ -3568,7 +3571,16 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     unawaited(_syncLoop());
     _emitDeckSnapshot();
     _scheduleSavePlayback();
-    await _ap.play();
+    // On macOS play() completes only after pause or end of playback.
+    if (_isMacPlayer) {
+      unawaited(_ap.play().catchError((Object error) {
+        if (_gen != playGen) return;
+        _logDiag('play_failed: $error');
+        _showPlaybackErrorSnackBar(tr('Не удалось запустить воспроизведение'));
+      }));
+    } else {
+      await _ap.play();
+    }
     _schedulePrewarm(playIdx - start);
     _extend(playIdx - start);
   }

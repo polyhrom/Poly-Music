@@ -642,7 +642,7 @@ class _FeedbackSheetState extends State<_FeedbackSheet> {
     tick();
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => const _FeedbackAccountGateway(),
+        builder: (_) => const AccountGateway(),
       ),
     );
   }
@@ -2280,15 +2280,15 @@ class _ThreadBubble extends StatelessWidget {
 }
 
 /// Navigates to [AccountPage] when signed in, or shows [AuthPage] with a clean
-/// back button and auto-returns to the feedback sheet once authentication completes.
-class _FeedbackAccountGateway extends StatefulWidget {
-  const _FeedbackAccountGateway();
+/// back button and auto-returns to the previous screen once authentication completes.
+class AccountGateway extends StatefulWidget {
+  const AccountGateway({super.key});
 
   @override
-  State<_FeedbackAccountGateway> createState() => _FeedbackAccountGatewayState();
+  State<AccountGateway> createState() => _AccountGatewayState();
 }
 
-class _FeedbackAccountGatewayState extends State<_FeedbackAccountGateway> {
+class _AccountGatewayState extends State<AccountGateway> {
   late final bool _startedUnauthed = !Api.instance.signedIn;
 
   @override

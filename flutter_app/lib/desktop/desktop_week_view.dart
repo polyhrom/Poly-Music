@@ -192,16 +192,6 @@ class _DesktopWeekViewState extends State<DesktopWeekView> {
     }
   }
 
-  String _rangeLabel(DateTime from, DateTime to) {
-    final ru = appLang.value == 'ru';
-    const ruM = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
-    const enM = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    if (ru) {
-      return '${from.day} ${ruM[from.month - 1]} — ${to.day} ${ruM[to.month - 1]}';
-    }
-    return '${enM[from.month - 1]} ${from.day} — ${enM[to.month - 1]} ${to.day}';
-  }
-
   String _fmtMin(int m) {
     if (m < 1) return '—';
     final en = appLang.value == 'en';
@@ -436,35 +426,15 @@ class _DesktopWeekViewState extends State<DesktopWeekView> {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            isAllTime
-                                ? '03 · ${tr('Статистика').toUpperCase()} · ${tr('За всё время').toUpperCase()}'
-                                : '03 · WEEKLY REPORT · ${_rangeLabel(d.from, d.to).toUpperCase()}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 1.35,
-                              color: ink3,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            tr('Твоя неделя'),
-                            style: TextStyle(
-                              fontSize: compact ? 26 : 32,
-                              height: 1.06,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -0.9,
-                              color: ink,
-                            ),
-                          ),
-                        ],
+                      child: Text(
+                        tr('Твоя неделя'),
+                        style: TextStyle(
+                          fontSize: compact ? 26 : 32,
+                          height: 1.06,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.9,
+                          color: ink,
+                        ),
                       ),
                     ),
                     const SizedBox(width: 12),

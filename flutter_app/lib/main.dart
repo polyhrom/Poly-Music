@@ -17,6 +17,7 @@ import 'package:path_provider/path_provider.dart';
 import 'album_page.dart';
 import 'ambient_pulse.dart';
 import 'anim_settings.dart';
+import 'home_favorite_transition.dart';
 import 'api.dart';
 import 'aod_studio.dart';
 import 'app_gradient.dart';
@@ -168,6 +169,7 @@ Future<void> main() async {
     audio.loadAudioSettings(),
     initWaveSettings(),
     if (restoredId > 0) ensureLocalAccountOwnership(restoredId),
+    if (!kIsWeb && !Api.instance.signedIn) enterGuestLibrary(),
   ]);
   if (Api.instance.signedIn) {
     // Hydrate saved playback asynchronously so up to 51 FFI track reconstructions don't block first frame.
@@ -440,11 +442,11 @@ class PolyApp extends StatelessWidget {
             debugShowCheckedModeBanner: false,
             // With the gradient on, the pages are see-through and it shows behind them all.
             theme: theme,
-            // Signing in is required: no session → the sign-in screen instead of the app.
+            // Native guests use the on-device library.
             home: ValueListenableBuilder<Account?>(
               valueListenable: Api.instance.account,
               builder: (context, acc, _) {
-                if (acc == null) return const AuthPage();
+                if (kIsWeb && acc == null) return const AuthPage();
                 final shellKey = ValueKey('shell_gen_${Api.instance.sessionGeneration}');
                 return _isDesktopNative
                     ? DesktopShell(key: shellKey)
@@ -4715,7 +4717,9 @@ class _FavoritesShelfState extends State<FavoritesShelf> {
   }
 
   @override
-  Widget build(BuildContext context) => FutureBuilder<List<Track>>(
+  Widget build(BuildContext context) => favoriteShelfSize(context, _shelf());
+
+  Widget _shelf() => FutureBuilder<List<Track>>(
         future: _favsFuture,
         builder: (context, snap) {
           final list = snap.data ?? const <Track>[];
@@ -4759,6 +4763,7 @@ class _FavoritesShelfState extends State<FavoritesShelf> {
                 const SizedBox(height: 8),
                 TrackGroup(
                   tracks: shown,
+                  itemWrapper: (i, child) => HomeFavoriteTransition(track: shown[i], child: child),
                   onPlay: (i) => audio.playList(list, i),
                 ),
               ],
@@ -4777,18 +4782,22 @@ class _FavoritesShelfState extends State<FavoritesShelf> {
                 scrollDirection: Axis.horizontal,
                 itemCount: list.length,
                 separatorBuilder: (_, _) => const SizedBox(width: 12),
-                itemBuilder: (context, i) => SizedBox(
-                  width: artDim,
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(24),
-                    onTap: () => audio.playList(list, i),
-                    onLongPress: () => showTrackMenu(context, list[i]),
-                    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                      _Art(list[i].artwork, artDim, i.isOdd ? artDim / 2 : 24),
-                      const SizedBox(height: 8),
-                      Text(list[i].title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
-                      Text(list[i].artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
-                    ]),
+                itemBuilder: (context, i) => HomeFavoriteTransition(
+                  track: list[i],
+                  horizontal: true,
+                  child: SizedBox(
+                    width: artDim,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(24),
+                      onTap: () => audio.playList(list, i),
+                      onLongPress: () => showTrackMenu(context, list[i]),
+                      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        _Art(list[i].artwork, artDim, i.isOdd ? artDim / 2 : 24),
+                        const SizedBox(height: 8),
+                        Text(list[i].title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w700)),
+                        Text(list[i].artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                      ]),
+                    ),
                   ),
                 ),
               ),

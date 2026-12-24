@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -16,6 +17,32 @@ import '../app_gradient.dart'
 import '../art.dart' show SoftBlurredCover;
 import '../main.dart' show peekAmbientCoverGlow, resolveAmbientCoverGlow;
 import 'desktop_theme_tokens.dart' show DesktopTokens;
+
+/// Keep mouse dragging local to shelves so text selection elsewhere still works.
+class DesktopCarousel extends StatelessWidget {
+  const DesktopCarousel({super.key, required this.height, required this.child});
+
+  final double height;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final behavior = ScrollConfiguration.of(context);
+    return SizedBox(
+      height: height,
+      child: ScrollConfiguration(
+        behavior: behavior.copyWith(
+          dragDevices: {
+            ...behavior.dragDevices,
+            PointerDeviceKind.mouse,
+            PointerDeviceKind.trackpad,
+          },
+        ),
+        child: child,
+      ),
+    );
+  }
+}
 
 /// Zero-`saveLayer` cascade entrance: pairs GPU [FadeTransition] and pixel-exact
 /// [Transform] during entrance, keeping a permanent widget chain and `>= 0.04`
@@ -2219,25 +2246,24 @@ class _DesktopSmoothScrollWrapperState
     Offset scrollDelta, {
     required bool shiftPressed,
   }) {
-    var passedViewport = false;
+    // A diagonal Magic Mouse event can contain tiny deltas on both axes.
+    // Pick the dominant axis before walking nested shelves and page views.
+    if (defaultTargetPlatform == TargetPlatform.macOS && !shiftPressed) {
+      scrollDelta = scrollDelta.dx.abs() > scrollDelta.dy.abs()
+          ? Offset(scrollDelta.dx, 0)
+          : Offset(0, scrollDelta.dy);
+    }
+    var signalListeners = 0;
     for (final entry in childResult.path) {
       final target = entry.target;
-      if (target is RenderAbstractViewport) {
-        passedViewport = true;
-        continue;
-      }
       if (target is RenderPointerListener && target.onPointerSignal != null) {
-        if (passedViewport) {
-          // Scrollable's own internal pointer-signal listener above its viewport.
-          passedViewport = false;
-          continue;
-        }
-        // Custom widget-level wheel handler (e.g., volume slider) hit before
-        // any Scrollable viewport: leave raw PointerScrollEvent untouched.
-        return null;
+        // Each Scrollable has one signal listener even when a gap between
+        // cards misses the viewport. An extra listener owns its own wheel
+        // input (e.g. the volume slider), so leave that event untouched.
+        if (++signalListeners > 1) return null;
       }
       if (target is _RenderDesktopScrollableHost) {
-        passedViewport = false;
+        signalListeners = 0;
         final scrollable = target.scrollable;
         if (!scrollable.mounted) continue;
         final pos = scrollable.position;
@@ -2269,6 +2295,12 @@ class _DesktopSmoothScrollWrapperState
     double delta,
   ) {
     if (!scrollable.mounted || !pos.hasPixels || !pos.hasContentDimensions) {
+      return;
+    }
+    if (defaultTargetPlatform == TargetPlatform.macOS &&
+        pos.axis == Axis.horizontal) {
+      // Follow precise horizontal input without adding a second spring.
+      pos.pointerScroll(delta);
       return;
     }
     final existing = _activeActivities[pos];

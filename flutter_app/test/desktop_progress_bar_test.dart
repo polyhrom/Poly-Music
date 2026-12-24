@@ -278,6 +278,50 @@ void main() {
   });
 
   group('DesktopPlayerBar modern 80px Yandex-style progress bar widget tests', () {
+    testWidgets('artist link highlights on hover and opens the artist', (
+      tester,
+    ) async {
+      final track = _sampleTrack();
+      final fake = _FakeAudioHandler(initialTrack: track);
+      audio = fake;
+      final nav = DesktopNavController();
+      addTearDown(fake.dispose);
+      addTearDown(nav.dispose);
+      tester.view.physicalSize = const Size(1100, 220);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: polyTheme(resolveAccentColor('violet')),
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.bottomCenter,
+              child: DesktopPlayerBar(nav: nav),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      final artist = find.text(track.artist);
+      TextStyle style() => tester.widget<Text>(artist).style!;
+      final initial = style();
+      expect(initial.decoration, TextDecoration.none);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer(location: Offset.zero);
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(tester.getCenter(artist));
+      await tester.pump();
+      expect(style().decoration, TextDecoration.underline);
+      expect(style().color, Theme.of(tester.element(artist)).colorScheme.onSurface);
+      await mouse.moveTo(Offset.zero);
+      await tester.pump();
+      expect(style(), initial);
+      await tester.tap(artist);
+      expect(nav.activeArtistName, track.artist);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets(
       '80px geometry, 12px radius, adaptive HSL cover bg, fallback colors, and always-visible Background Split Fill',
       (tester) async {

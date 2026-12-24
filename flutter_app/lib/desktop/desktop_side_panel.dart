@@ -23,6 +23,9 @@ import '../karaoke_text.dart';
 import '../lyric_hit.dart'
     show
         LyricsData,
+        LyricTimingStatus,
+        timingStatusFor,
+        ensureLyricTiming,
         cycleTrackLyricsProvider,
         fetchLyricsWithFallback,
         findActiveLyricIndex,
@@ -1376,6 +1379,7 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
     _tempo = peekLyricsTempo(key);
     final cached = peekCachedLyrics(widget.track);
     if (cached != null) {
+      ensureLyricTiming(widget.track);
       final liveDur = _safeAudio()?.player.duration;
       final cur = _safeAudio()?.current;
       if (liveDur != null && liveDur.inSeconds > 10 && cur != null && lyricsTrackKey(cur) == key) {
@@ -1425,7 +1429,9 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
             LyricsData.fromSongLyrics(local, provider: 'lrclib', aligned: true),
           );
           if (data.isNotEmpty) {
-            res = (data, 'LRCLIB');
+            if (!mounted || _trackKey != key) return;
+            ensureLyricTiming(widget.track, fallback: data);
+            res = peekCachedLyrics(widget.track);
           }
         }
       }
@@ -2191,7 +2197,67 @@ class _DesktopLyricsViewState extends State<DesktopLyricsView> {
   Widget build(BuildContext context) {
     return ValueListenableBuilder<AnimationQuality>(
       valueListenable: animQuality,
-      builder: (context, _, _) => _buildBody(context),
+      builder: (context, _, _) {
+        final body = _buildBody(context);
+        final data = _data;
+        final status = timingStatusFor(widget.track);
+        if (status == null || data == null || data.instrumental ||
+            data.synced.isNotEmpty || _loading) {
+          return body;
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ValueListenableBuilder<LyricTimingStatus>(
+              valueListenable: status,
+              builder: (context, phase, _) => _timingBar(context, phase),
+            ),
+            Expanded(child: body),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _timingBar(BuildContext context, LyricTimingStatus phase) {
+    final busy = phase == LyricTimingStatus.waiting ||
+        phase == LyricTimingStatus.recognizing;
+    final label = switch (phase) {
+      LyricTimingStatus.waiting => tr('Ожидание загрузки аудио'),
+      LyricTimingStatus.recognizing => tr('Распознавание текста'),
+      LyricTimingStatus.noMatch => tr('Недостаточно совпадений'),
+      LyricTimingStatus.unavailable => tr('Аудио недоступно для распознавания'),
+      _ => '',
+    };
+    if (label.isEmpty) return const SizedBox.shrink();
+    final ink = widget.immersive ? Colors.white : Theme.of(context).colorScheme.onSurface;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Icon(Icons.graphic_eq_rounded, size: 16, color: ink),
+              const SizedBox(width: 8),
+              Expanded(child: Text(label,
+                style: TextStyle(color: ink, fontSize: 13, fontWeight: FontWeight.w500))),
+              if (!busy)
+                IconButton(
+                  tooltip: tr('Повторить'),
+                  onPressed: () => ensureLyricTiming(widget.track, retry: true),
+                  icon: Icon(Icons.refresh_rounded, size: 18, color: ink),
+                ),
+            ],
+          ),
+          if (busy) ...[
+            const SizedBox(height: 8),
+            LinearProgressIndicator(
+              color: ink, backgroundColor: ink.withValues(alpha: .15),
+              minHeight: 3, borderRadius: BorderRadius.circular(2),
+            ),
+          ],
+        ],
+      ),
     );
   }
 

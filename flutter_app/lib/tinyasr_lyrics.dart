@@ -186,8 +186,22 @@ List<LyricLine> _alignPlain(
   }
   final matches = _matches(source, heard);
   final count = matches.where((m) => m >= 0).length;
+  // Missing verses and repeated hooks can dominate the written text. Accept
+  // sparse transcripts only with diverse anchors across the whole song.
+  final strong = [
+    for (var i = 0; i < matches.length; i++)
+      if (matches[i] >= 0 && source[i].length >= 4) i,
+  ];
+  final distributed =
+      count * 5 >= source.length &&
+      count * 2 >= heard.length &&
+      strong.map((i) => source[i]).toSet().length >= 12 &&
+      strong.first * 3 < source.length &&
+      strong.last * 3 >= source.length * 2 &&
+      times[matches[strong.last]].start - times[matches[strong.first]].start >=
+          duration * .45;
   if ((count < 4 && count != source.length) ||
-      count * 3 < source.length ||
+      (count * 3 < source.length && !distributed) ||
       count * 4 < heard.length) {
     return [];
   }
@@ -270,8 +284,9 @@ Future<List<LyricLine>?> requestTinyAsr(
   String url,
   String plain,
   List<LyricLine> synced,
-  bool Function() current,
-) async {
+  bool Function() current, {
+  void Function(bool waiting)? onWaiting,
+}) async {
   final uri = Uri.tryParse(url);
   if (kIsWeb ||
       uri == null ||
@@ -287,13 +302,25 @@ Future<List<LyricLine>?> requestTinyAsr(
   final client = createLocalDirectHttpClient();
   try {
     // Playback may still be writing the cache when lyrics arrive.
-    for (final delay in [0, 2, 5, 10, 20, 40, 60, 120]) {
+    for (var attempt = 0; attempt < 64; attempt++) {
+      final delay = attempt == 0 ? 0 : (attempt < 5 ? 2 : 5);
       if (delay > 0) await Future<void>.delayed(Duration(seconds: delay));
       if (!current()) return null;
+      if (attempt > 0) {
+        final probe = await client
+            .head(endpoint)
+            .timeout(const Duration(seconds: 5));
+        if (probe.statusCode == 404) continue;
+        if (!current()) return null;
+      }
+      onWaiting?.call(false);
       final response = await client
           .get(endpoint)
           .timeout(const Duration(minutes: 5));
-      if (response.statusCode == 404) continue;
+      if (response.statusCode == 404) {
+        if (current()) onWaiting?.call(true);
+        continue;
+      }
       if (response.statusCode != 200 || !current()) return null;
       return await compute(_decodeAndAlign, (
         plain,

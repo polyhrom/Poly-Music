@@ -54,6 +54,22 @@ void main() {
     expect(alignTinyAsr(plain, words.take(1).toList(), 12), isEmpty);
   });
 
+  test('accepts distributed distinct anchors but not a repeated word', () {
+    List<LyricLine> align(bool repeat) {
+      String token(int i) => repeat ? 'echo' : 'anchor$i';
+      final rows = [
+        for (var i = 0; i < 15; i++) '${token(i)} first second third',
+      ];
+      return alignTinyAsr(rows.join('\n'), [
+        for (var i = 0; i < rows.length; i++)
+          (text: token(i), start: i * 3.0, end: i * 3.0 + .5),
+      ], 45);
+    }
+
+    expect(align(false), hasLength(15));
+    expect(align(true), isEmpty);
+  });
+
   for (final stale in [false, true]) {
     test('background cache update, provider changed = $stale', () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -72,6 +88,7 @@ void main() {
       final initial = await fetchLyricsWithFallback(track);
       expect(initial!.$1.synced, isEmpty);
       final req = await request.timeout(const Duration(seconds: 4));
+      expect(timingStatusFor(track)!.value, LyricTimingStatus.recognizing);
       expect(req.uri.path, '/asr/token/local/12');
       if (stale) {
         seedLyricsMemoryCache(track, (const LyricsData(plain: 'new'), 'next'));
@@ -95,6 +112,7 @@ void main() {
         expect(changed.isCompleted, isFalse);
       } else {
         await changed.future.timeout(const Duration(seconds: 4));
+        expect(timingStatusFor(track)!.value, LyricTimingStatus.done);
         expect(peekCachedLyrics(track)!.$1.synced.first, isA<TimedLyricLine>());
       }
     });

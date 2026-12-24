@@ -26,6 +26,9 @@ class ApiException implements Exception {
 
   /// A line for people.
   String get message => switch (code) {
+        'local_library_error' => appLang.value == 'en'
+            ? 'Could not save your local library. Check free space and try again.'
+            : 'Не удалось сохранить медиатеку. Проверь свободное место и попробуй снова.',
         'wrong_credentials' => tr('Неверный логин или пароль'),
         'username_taken' => tr('Это имя уже занято'),
         'email_taken' => tr('Эта почта уже привязана к другому аккаунту'),
@@ -426,7 +429,10 @@ class Api {
     if (onBeforeSessionStart != null) {
       try {
         await onBeforeSessionStart!(nextId);
-      } catch (_) {}
+      } catch (_) {
+        // Never activate cloud sync over an unparked guest library.
+        throw ApiException('local_library_error');
+      }
     }
     _token = token;
     _streamTicket = null;

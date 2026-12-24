@@ -44,6 +44,7 @@ import 'desktop_motion.dart'
         DesktopTapScale;
 import 'desktop_side_panel.dart' show DesktopLyricsView;
 import 'desktop_theme_tokens.dart';
+import 'motion_cover.dart';
 import 'win_platform_service.dart';
 
 PolyAudioHandler? _safeAudio() {
@@ -760,7 +761,7 @@ class _DesktopPlayerViewState extends State<DesktopPlayerView>
         children: [
           _PlayerCoverCard(
             handler: handler,
-            trackKey: '${track.source}:${track.id}',
+            track: track,
             artUrl: artUrl,
             side: side,
             decodeSize: artDecodeSize,
@@ -1063,7 +1064,7 @@ class _DesktopPlayerViewState extends State<DesktopPlayerView>
 class _PlayerCoverCard extends StatelessWidget {
   const _PlayerCoverCard({
     required this.handler,
-    required this.trackKey,
+    required this.track,
     required this.artUrl,
     required this.side,
     this.decodeSize,
@@ -1071,7 +1072,8 @@ class _PlayerCoverCard extends StatelessWidget {
   });
 
   final PolyAudioHandler handler;
-  final String trackKey;
+  final Track track;
+  String get trackKey => '${track.source}:${track.id}';
   final String? artUrl;
   final double side;
   final double? decodeSize;
@@ -1099,6 +1101,39 @@ class _PlayerCoverCard extends StatelessWidget {
         final smooth =
             q == AnimationQuality.smooth &&
             !MediaQuery.disableAnimationsOf(context);
+        final artwork = AnimatedSwitcher(
+          duration: isAnimationsOff
+              ? Duration.zero
+              : Duration(milliseconds: isReducedMotion ? 110 : 210),
+          switchInCurve: Curves.easeOutCubic,
+          switchOutCurve: Curves.easeInCubic,
+          child: canArt
+              ? KeyedSubtree(
+                  key: ValueKey('art_${artUrl!}'),
+                  child: Padding(
+                    padding: const EdgeInsets.all(0.5),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(
+                        math.max(0.0, cornerRadius - 0.5),
+                      ),
+                      child: SizedBox.expand(
+                        child: artImage(
+                          artUrl!,
+                          size: decodeSize ?? math.min(side, 384),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              : Center(
+                  key: ValueKey('noart_$trackKey'),
+                  child: Icon(
+                    Icons.music_note_rounded,
+                    size: side * 0.30,
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.55),
+                  ),
+                ),
+        );
         final card = GestureDetector(
           onTap: () {
             tick();
@@ -1132,39 +1167,15 @@ class _PlayerCoverCard extends StatelessWidget {
               ),
             ),
             clipBehavior: Clip.antiAlias,
-            child: AnimatedSwitcher(
-              duration: isAnimationsOff
-                  ? Duration.zero
-                  : Duration(milliseconds: isReducedMotion ? 110 : 210),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              child: canArt
-                  ? KeyedSubtree(
-                      key: ValueKey('art_${artUrl!}'),
-                      child: Padding(
-                        padding: const EdgeInsets.all(0.5),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(
-                            math.max(0.0, cornerRadius - 0.5),
-                          ),
-                          child: SizedBox.expand(
-                            child: artImage(
-                              artUrl!,
-                              size: decodeSize ?? math.min(side, 384),
-                            ),
-                          ),
-                        ),
-                      ),
-                    )
-                  : Center(
-                      key: ValueKey('noart_$trackKey'),
-                      child: Icon(
-                        Icons.music_note_rounded,
-                        size: side * 0.30,
-                        color: cs.onSurfaceVariant.withValues(alpha: 0.55),
-                      ),
-                    ),
-            ),
+            child: !smooth || _isWidgetTest() || track.source == 'local'
+                ? artwork
+                : MotionCover(
+                    key: ValueKey(trackKey),
+                    track: track,
+                    playing: playing,
+                    position: () => handler.player.position,
+                    child: artwork,
+                  ),
           ),
         );
 

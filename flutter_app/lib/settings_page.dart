@@ -2566,7 +2566,16 @@ class _SettingsPageState extends State<SettingsPage> {
     return ValueListenableBuilder<Account?>(
       valueListenable: Api.instance.account,
       builder: (context, acc, _) {
-        if (acc == null) return const SizedBox.shrink();
+        if (acc == null) {
+          return ListTile(
+            leading: const Icon(Icons.account_circle_outlined),
+            title: Text(tr('Войти в Poly Music')),
+            subtitle: Text(tr('Личный кабинет, синхронизация')),
+            onTap: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(builder: (_) => const AccountGateway()),
+            ),
+          );
+        }
         final flow = isFlowSurfacePreset();
         return Padding(
           padding: const EdgeInsets.only(bottom: 12),
@@ -3482,7 +3491,7 @@ class _SettingsPageState extends State<SettingsPage> {
             ListTile(
               contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
               leading: const SettingsIcon(Icons.lyrics_outlined),
-              title: const Text('TinyASR · GPL-3.0-or-later'),
+              title: Text("${tr('Распознавание текста')} · GPL-3.0-or-later"),
               subtitle: const Text('Based on mokaGram by @ecronx (https://t.me/ecronx). '
                   'https://github.com/mokagram/mokagram'),
               onTap: () => launchUrl(Uri.parse('https://github.com/mokagram/mokagram')),

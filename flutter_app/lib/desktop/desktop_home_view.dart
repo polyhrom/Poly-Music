@@ -1,4 +1,4 @@
-// Desktop Home view: greeting, borderless «Моя волна» silk-wave stage,
+// Desktop Home view: borderless «Моя волна» silk-wave stage,
 // Quick Access, editorial Personal Mixes, Artists for You, Shared Wave (Blend),
 // Favorites, Trending, and For You shelves.
 import 'dart:async';
@@ -6,7 +6,7 @@ import 'dart:math' as math;
 
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/gestures.dart';
+import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import '../poly_liquid_loader.dart' show PolyLiquidLoader;
 import 'package:flutter/rendering.dart' show ScrollCacheExtent;
@@ -18,12 +18,13 @@ import '../art.dart';
 import '../artist_page.dart';
 import '../blend.dart' show startBlend;
 import '../flow_surface.dart' show FlowTextVeil, FlowTrackRowHighlight;
+import '../home_favorite_transition.dart';
 import '../history.dart' show historyVersion;
 import '../i18n.dart';
 import '../lava_glass.dart';
 import '../library_page.dart'
     show addToPlaylistSheet, favTileCoverWidget, playlistsVersion;
-import '../main.dart' show audio, friendlyError, greeting;
+import '../main.dart' show audio, friendlyError;
 import '../player_extras.dart' show favoritesVersion;
 import '../profile_model.dart' show ProfileUser;
 import '../settings_page.dart' show tick;
@@ -59,7 +60,7 @@ import '../wave_collections.dart'
 import '../wave_sheet.dart';
 import 'desktop_dialogs.dart' show showDesktopWaveDialog;
 import 'desktop_motion.dart'
-    show DesktopCascadeItem, DesktopSmoothScrollWrapper, DesktopTapScale;
+    show DesktopCarousel, DesktopCascadeItem, DesktopSmoothScrollWrapper, DesktopTapScale;
 import 'desktop_theme_tokens.dart'
     show DesktopNavController, DesktopNavTab, DesktopTokens;
 
@@ -785,8 +786,6 @@ class _DesktopHomeViewState extends State<DesktopHomeView> {
 
   @override
   Widget build(BuildContext context) {
-    final t = Theme.of(context);
-    final cs = t.colorScheme;
     final cur = _safeAudioCurrent();
     final isWaveActive = _safeAudioIsWave() && cur != null;
     final isWavePlaying = _isPlaying && isWaveActive;
@@ -852,37 +851,6 @@ class _DesktopHomeViewState extends State<DesktopHomeView> {
         scrollCacheExtent: const ScrollCacheExtent.pixels(1200.0),
         padding: EdgeInsets.fromLTRB(22, lava ? 2 : 6, 22, 32),
         children: [
-          DesktopCascadeItem(
-            index: cascadeIdx++,
-            child: ValueListenableBuilder<Account?>(
-              valueListenable: Api.instance.account,
-              builder: (context, acc, _) {
-                final name = acc?.displayName?.trim().isNotEmpty == true
-                    ? acc!.displayName!.trim()
-                    : (acc?.username?.trim().isNotEmpty == true
-                        ? acc!.username!.trim()
-                        : null);
-                final title = name != null ? '${greeting()}, $name' : greeting();
-                return Padding(
-                  padding: EdgeInsets.only(bottom: lava ? 2 : 14),
-                  child: FlowTextVeil(
-                    padX: 20,
-                    padY: 10,
-                    child: Text(
-                      title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: cs.onSurface.withValues(alpha: 0.72),
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
           DesktopCascadeItem(
             index: cascadeIdx++,
             child: _WaveSilkStage(
@@ -1037,29 +1005,33 @@ class _DesktopHomeViewState extends State<DesktopHomeView> {
             const SizedBox(height: 22),
             DesktopCascadeItem(
               index: cascadeIdx++,
-              child: _favoriteTracks.isEmpty
-                  ? _EmptyShelfBanner(
-                      title: tr('Любимое'),
-                      subtitle: tr('Жми ♥ в плеере — трек появится здесь.'),
-                      actionLabel: tr('Все'),
-                      onAction: () =>
-                          widget.nav.selectTab(DesktopNavTab.favorites),
-                    )
-                  : _DesktopTrackShelf(
-                      title: tr('Любимое'),
-                      tracks: _favoriteTracks.take(12).toList(),
-                      playingUrl: _playingUrl,
-                      isPlaying: _isPlaying,
-                      moreLabel: tr('Все'),
-                      onMore: () {
-                        tick();
-                        widget.nav.selectTab(DesktopNavTab.favorites);
-                      },
-                      onPlay: (i) {
-                        tick();
-                        audio.playList(_favoriteTracks, i);
-                      },
-                    ),
+              child: favoriteShelfSize(
+                context,
+                _favoriteTracks.isEmpty
+                    ? _EmptyShelfBanner(
+                        title: tr('Любимое'),
+                        subtitle: tr('Жми ❤️ в плеере — трек появится здесь.'),
+                        actionLabel: tr('Все'),
+                        onAction: () =>
+                            widget.nav.selectTab(DesktopNavTab.favorites),
+                      )
+                    : _DesktopTrackShelf(
+                        title: tr('Любимое'),
+                        tracks: _favoriteTracks.take(12).toList(),
+                        animateFavorites: true,
+                        playingUrl: _playingUrl,
+                        isPlaying: _isPlaying,
+                        moreLabel: tr('Все'),
+                        onMore: () {
+                          tick();
+                          widget.nav.selectTab(DesktopNavTab.favorites);
+                        },
+                        onPlay: (i) {
+                          tick();
+                          audio.playList(_favoriteTracks, i);
+                        },
+                      ),
+              ),
             ),
           ],
           // 9. Trending Now («Сейчас в тренде»)
@@ -1257,31 +1229,6 @@ class _WaveSilkStage extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Flexible(
-                              child: Text(
-                                '01 · FLOW SURFACE',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w600,
-                                  letterSpacing: 1.5,
-                                  color: cs.onSurfaceVariant.withValues(alpha: 0.85),
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Container(
-                              width: 24,
-                              height: 1,
-                              color: cs.onSurface.withValues(alpha: 0.22),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 10),
                         Text(
                           tr('Моя волна'),
                           style: TextStyle(
@@ -2288,31 +2235,22 @@ class _DesktopHorizontalShelfState extends State<_DesktopHorizontalShelf> {
         ),
         const SizedBox(height: 5),
         RepaintBoundary(
-          child: SizedBox(
+          child: DesktopCarousel(
             height: effectiveHeight,
-            child: ScrollConfiguration(
-              behavior: ScrollConfiguration.of(context).copyWith(
-                dragDevices: const {
-                  PointerDeviceKind.touch,
-                  PointerDeviceKind.mouse,
-                  PointerDeviceKind.trackpad,
-                  PointerDeviceKind.stylus,
-                },
-              ),
-              child: NotificationListener<ScrollMetricsNotification>(
-                onNotification: (_) {
-                  _updateArrows();
-                  return false;
-                },
-                child: ListView.separated(
-                  controller: _ctrl,
-                  scrollCacheExtent: const ScrollCacheExtent.pixels(720.0),
-                  padding: const EdgeInsets.fromLTRB(3, 5, 3, 8),
-                  scrollDirection: Axis.horizontal,
-                  itemCount: widget.itemCount,
-                  separatorBuilder: (_, _) => SizedBox(width: widget.spacing),
-                  itemBuilder: widget.itemBuilder,
-                ),
+            child: NotificationListener<ScrollMetricsNotification>(
+              onNotification: (_) {
+                _updateArrows();
+                return false;
+              },
+              child: ListView.separated(
+                controller: _ctrl,
+                scrollCacheExtent: const ScrollCacheExtent.pixels(720.0),
+                padding: const EdgeInsets.fromLTRB(3, 5, 3, 8),
+                scrollDirection: Axis.horizontal,
+                dragStartBehavior: DragStartBehavior.down,
+                itemCount: widget.itemCount,
+                separatorBuilder: (_, _) => SizedBox(width: widget.spacing),
+                itemBuilder: widget.itemBuilder,
               ),
             ),
           ),
@@ -2325,6 +2263,7 @@ class _DesktopHorizontalShelfState extends State<_DesktopHorizontalShelf> {
 class _DesktopTrackShelf extends StatelessWidget {
   const _DesktopTrackShelf({
     required this.title,
+    this.animateFavorites = false,
     required this.tracks,
     required this.playingUrl,
     required this.isPlaying,
@@ -2334,6 +2273,7 @@ class _DesktopTrackShelf extends StatelessWidget {
   });
 
   final String title;
+  final bool animateFavorites;
   final List<Track> tracks;
   final String? playingUrl;
   final bool isPlaying;
@@ -2351,7 +2291,7 @@ class _DesktopTrackShelf extends StatelessWidget {
       itemBuilder: (context, i) {
         final t = tracks[i];
         final isCurrent = playingUrl != null && playingUrl == t.url;
-        return _DesktopTrackCard(
+        final card = _DesktopTrackCard(
           track: t,
           isCurrent: isCurrent,
           isPlaying: isCurrent && isPlaying,
@@ -2368,6 +2308,9 @@ class _DesktopTrackShelf extends StatelessWidget {
             }
           },
         );
+        return animateFavorites
+            ? HomeFavoriteTransition(track: t, horizontal: true, child: card)
+            : card;
       },
     );
   }
@@ -3613,11 +3556,12 @@ class _QuantumCollectionGridState extends State<_QuantumCollectionGrid> {
           ],
         ),
         const SizedBox(height: 12),
-        SizedBox(
+        DesktopCarousel(
           height: 244,
           child: ListView.separated(
             controller: _scrollCtrl,
             scrollDirection: Axis.horizontal,
+            dragStartBehavior: DragStartBehavior.down,
             itemCount: collections.length,
             separatorBuilder: (_, _) => const SizedBox(width: 14),
             itemBuilder: (context, i) => SizedBox(
@@ -3911,67 +3855,39 @@ class _RecentFavoritesTwoColSection extends StatelessWidget {
           ],
         ),
         const SizedBox(height: 10),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final twoCol = constraints.maxWidth >= 620 && tracks.length >= 2;
-            if (!twoCol) {
-              return Column(
+        favoriteShelfSize(
+          context,
+          LayoutBuilder(
+            builder: (context, constraints) {
+              Widget rows(int start, int end) => Column(
+                    children: [
+                      for (var i = start; i < end; i++)
+                        HomeFavoriteTransition(
+                          track: tracks[i],
+                          child: _TwoColTrackRow(
+                            track: tracks[i],
+                            isCurrent: playingUrl == tracks[i].url,
+                            isPlaying: isPlaying && playingUrl == tracks[i].url,
+                            onTap: () => onPlay(i),
+                          ),
+                        ),
+                    ],
+                  );
+
+              if (constraints.maxWidth < 620) return rows(0, tracks.length);
+              final half = (tracks.length / 2).ceil();
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  for (var i = 0; i < tracks.length; i++)
-                    _TwoColTrackRow(
-                      track: tracks[i],
-                      isCurrent:
-                          playingUrl != null && playingUrl == tracks[i].url,
-                      isPlaying: playingUrl != null &&
-                          playingUrl == tracks[i].url &&
-                          isPlaying,
-                      onTap: () => onPlay(i),
-                    ),
+                  Expanded(child: rows(0, half)),
+                  if (tracks.length > 1) ...[
+                    const SizedBox(width: 24),
+                    Expanded(child: rows(half, tracks.length)),
+                  ],
                 ],
               );
-            }
-            final half = (tracks.length / 2).ceil();
-            final left = tracks.take(half).toList();
-            final right = tracks.skip(half).toList();
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    children: [
-                      for (var i = 0; i < left.length; i++)
-                        _TwoColTrackRow(
-                          track: left[i],
-                          isCurrent:
-                              playingUrl != null && playingUrl == left[i].url,
-                          isPlaying: playingUrl != null &&
-                              playingUrl == left[i].url &&
-                              isPlaying,
-                          onTap: () => onPlay(i),
-                        ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 24),
-                Expanded(
-                  child: Column(
-                    children: [
-                      for (var i = 0; i < right.length; i++)
-                        _TwoColTrackRow(
-                          track: right[i],
-                          isCurrent:
-                              playingUrl != null && playingUrl == right[i].url,
-                          isPlaying: playingUrl != null &&
-                              playingUrl == right[i].url &&
-                              isPlaying,
-                          onTap: () => onPlay(half + i),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            );
-          },
+            },
+          ),
         ),
       ],
     );

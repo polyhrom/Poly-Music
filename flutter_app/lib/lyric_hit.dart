@@ -879,7 +879,10 @@ Future<LyricsData?> tryLoadLocalSidecarLrc(Track t) async {
 
 // ───────────────────────── Shared LRU cache + in-flight deduplication + waterfall
 
+enum LyricTimingStatus { idle, waiting, recognizing, noMatch, unavailable, done }
+
 class _LyricsCacheItem {
+  final status = ValueNotifier(LyricTimingStatus.idle);
   final (LyricsData, String?)? value;
   final int storedAtMs;
   final int alt;
@@ -909,6 +912,22 @@ void _putLyricsCache(String key, (LyricsData, String?)? value, int alt) {
   );
 }
 
+ValueListenable<LyricTimingStatus>? timingStatusFor(Track track) =>
+    _lyricsMemCache[lyricsTrackKey(track)]?.status;
+
+void ensureLyricTiming(Track track, {LyricsData? fallback, bool retry = false}) {
+  final key = lyricsTrackKey(track);
+  if (_lyricsMemCache[key]?.value == null && fallback != null) {
+    _putLyricsCache(key, (fallback, 'LRCLIB'), 0);
+  }
+  final entry = _lyricsMemCache[key];
+  if (entry == null) return;
+  if (retry && entry.status.value == LyricTimingStatus.noMatch) {
+    entry.timingStarted = false;
+  }
+  unawaited(_addAutoTiming(track, entry));
+}
+
 // Keep the plain result visible while the local recognizer runs. A refresh,
 // provider change or eviction invalidates the job, even for the same track.
 Future<void> _addAutoTiming(Track t, _LyricsCacheItem entry) async {
@@ -925,18 +944,34 @@ Future<void> _addAutoTiming(Track t, _LyricsCacheItem entry) async {
   bool current() => identical(_lyricsMemCache[key], entry);
   entry.timingStarted = true;
   try {
-    final lines = await requestTinyAsr(t.url, data.plain, data.synced, current);
+    entry.status.value = LyricTimingStatus.recognizing;
+    final lines = await requestTinyAsr(t.url, data.plain, data.synced, current,
+      onWaiting: (waiting) {
+        if (current()) {
+          entry.status.value = waiting ? LyricTimingStatus.waiting : LyricTimingStatus.recognizing;
+        }
+      },
+    );
+    if (!current()) return;
     if (lines == null) {
       entry.timingStarted = false;
+      entry.status.value = LyricTimingStatus.unavailable;
       return;
     }
-    if (!current() || lines.isEmpty) return;
+    if (lines.isEmpty) {
+      entry.status.value = LyricTimingStatus.noMatch;
+      return;
+    }
+    entry.status.value = LyricTimingStatus.done;
     final timed = data.copyWith(synced: lines, aligned: true);
     _putLyricsCache(key, (timed, pair.$2), entry.alt);
-    _lyricsMemCache[key]!.autoTimed = true;
+    _lyricsMemCache[key]!
+      ..autoTimed = true
+      ..status.value = LyricTimingStatus.done;
     lyricsRevision.value++;
   } catch (_) {
     entry.timingStarted = false;
+    if (current()) entry.status.value = LyricTimingStatus.unavailable;
   }
 }
 

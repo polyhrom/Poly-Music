@@ -1,9 +1,9 @@
 # Poly Music
 
-Кроссплатформенный музыкальный плеер для **Android**, **Windows** и **Linux** на базе **Flutter + Rust**.
+Кроссплатформенный музыкальный плеер для **Android**, **Windows**, **Linux** и **macOS** на базе **Flutter + Rust**.
 Без рекламы, с офлайн-кэшем, синхронизированными текстами песен, «Моей волной», совместным прослушиванием и переносом плейлистов из других сервисов.
 
-> **English summary:** Poly Music is a cross-platform Flutter + Rust music player for Android, Windows, and Linux. This repository publishes the **full client source code** under a [Source-Available / All Rights Reserved](LICENSE) license so anyone can independently audit the app's network, storage, and audio behavior.
+> **English summary:** Poly Music is a cross-platform Flutter + Rust music player for Android, Windows, Linux, and macOS. This repository publishes the **full client source code** under a [Source-Available / All Rights Reserved](LICENSE) license so anyone can independently audit the app's network, storage, and audio behavior.
 
 ---
 
@@ -28,10 +28,11 @@
 
 - **Интерфейс Flow Matrix и Flow Paper:** две фирменные темы (чистый OLED-чёрный Flow Matrix и светлая галерейная бумага Flow Paper), единый дизайн для ПК и Android.
 - **Нативное Rust-ядро (`crates/` + `flutter_app/rust/`)** — собственный локальный аудио-прокси, WASAPI/ALSA вывод, ReplayGain / нормализация громкости, кэширование и поиск без внешних CLI-зависимостей.
-- **Платформы:** Android (APK), Windows (единый `.exe` без установки зависимостей), Linux (`.AppImage` и `.deb`).
+- **Платформы:** Android (APK), Windows (единый `.exe` без установки зависимостей), Linux (`.AppImage` и `.deb`), [локальная сборка macOS](#macos-dmg) (`.dmg`, Apple Silicon).
 - **Интеграция с ПК:** перебиндиваемые локальные и глобальные горячие клавиши (работают даже в фоне и в трее), интеграция с системным плеером Windows (SMTC) и Linux (MPRIS).
 - **Музыкальные источники:** SoundCloud, YouTube Music, Spotify, Bandcamp, локальные аудиофайлы с тегами и обложками, а также настраиваемый пресет поиска «Своё».
 - **Плейлисты и перенос:** перенос плейлистов, альбомов и «Любимого» из Яндекс Музыки, VK Музыки, Spotify, YouTube Music и SoundCloud.
+- **Видео в полноэкранном плеере на ПК.** Canvas запускается автоматически. Если плеер нашёл клип, под обложкой появляется переключатель. Нажмите на хлопушку, чтобы загрузить видео без звуковой дорожки до 1080p. Звук остаётся у текущего трека. Плеер хранит до 512 МБ видео в локальном кэше. При сниженной анимации и для локальных файлов поиск отключён.
 - **Тексты песен и альбомы:** синхронизированные тексты (LRC) с автопрокруткой, страницы артистов с дискографией и альбомами.
 - **Офлайн-режим:** сохранение треков и плейлистов в локальный кэш для прослушивания без интернета.
 - **Социальные функции и синхронизация (опционально):** аккаунт синхронизирует библиотеку, историю и «Мою волну» между телефоном и ПК; работают комнаты совместного прослушивания.
@@ -57,6 +58,7 @@
 1. **Полный исходный код клиента открыт** (`flutter_app/lib/`, `flutter_app/rust/`, `crates/`). Вы можете проверить каждый сетевой запрос, каждое разрешение Android/Windows/Linux и всю работу с файлами.
 2. **Нет рекламы, скрытых трекеров и фоновой слежки.** Приложение обращается только к:
    - `music.polyhrome.online` — опциональный бэкенд синхронизации, аккаунтов, «Моей волны» и проверки обновлений (плеер работает и в автономном режиме);
+   - каталогу Canvas Downloader для поиска артиста, Spotify oEmbed для сверки названия и `canvaz.scdn.co` для показа Canvas. Для поиска клипа плеер отправляет название и исполнителя в YouTube Music, сравнивает превью с `i.ytimg.com` и при необходимости повторяет поиск на YouTube через `yt-dlp`;
    - публичным эндпоинтам музыкальных источников (SoundCloud, YouTube Music, Bandcamp) и метаданных обложек/альбомов/текстов (Deezer, iTunes, LRCLIB, Genius).
 3. **Почему официальные релизы обфусцированы, а сервер закрыт?**
    - Серверная часть (рекомендательный движок «Моей волны», аккаунты, инфраструктура синхронизации и админ-панель) хранится в приватном репозитории для защиты сервиса от злоупотреблений и несанкционированного клонирования.
@@ -89,6 +91,25 @@
 
 ---
 
+<a id="macos-dmg"></a>
+## Сборка DMG для macOS
+
+Целевая платформа — Mac с Apple Silicon и macOS 13 или новее. Для сборки нужны полный Xcode с установленными компонентами, Flutter с Dart 3.13.5 или новее, Rust с Cargo, CocoaPods и Python 3. Скрипт проверялся с Flutter 3.50.4 и Xcode 27. Команды выполняются из корня репозитория.
+
+```bash
+cd flutter_app
+python3 -m venv build/dmg-env
+source build/dmg-env/bin/activate
+python -m pip install dmgbuild==1.6.5
+./scripts/build-macos.sh
+```
+
+Скрипт собирает Rust в режиме release, создаёт временный проект macOS без Firebase Push и Crashlytics, добавляет `libpoly_core.dylib` и подписывает приложение локально (ad hoc). После проверки подписи и образа файл появится в `flutter_app/build/PolyMusic-<версия>-macOS-arm64.dmg`. Версия берётся из `pubspec.yaml`. Для распространения через Developer ID нужны отдельная подпись и нотарификация.
+
+Откройте DMG и перетащите PolyMusic в Applications. Для клипов установите `brew install yt-dlp` на том Mac, где слушаете музыку. Без него доступны Canvas и уже закэшированные клипы. Если YouTube требует входа, можно скопировать ссылку на найденное видео. Фон Finder для обычных и Retina-дисплеев и координаты значков находятся в [macos_packaging](flutter_app/macos_packaging).
+
+Для сборки видеоплеера на Linux нужны заголовки `libmpv` и `libepoxy` (в Debian/Ubuntu — `libmpv-dev libepoxy-dev`).
+
 ## Локальная проверка и тесты
 
 Для аудита и запуска тестов (требуются Flutter SDK и Rust/Cargo):
@@ -113,13 +134,3 @@ flutter test --no-pub
 **Copyright © 2025–2026 Polyhrom. All Rights Reserved.**
 
 Исходный код открыт **только для просмотра, аудита безопасности и личной проверки**. Копирование, распространение, ребрендинг, публикация сторонних сборок и коммерческое использование без письменного разрешения автора запрещены. Полный текст: [LICENSE](LICENSE).
-
-### TinyASR
-
-Automatic lyric timing uses the TinyASR music decoder and en-ru-uk / Silero models from
-[mokaGram](https://github.com/mokagram/mokagram/tree/ab8706b744/Telegram/ThirdParty/tinyasr).
-Based on mokaGram by @ecronx (https://t.me/ecronx). https://github.com/mokagram/mokagram
-
-The vendored Rust crate retains its [GPL-3.0-or-later license](flutter_app/rust/vendor/tinyasr/LICENSE)
-and [notice](flutter_app/rust/vendor/tinyasr/MOKAGRAM_NOTICE.md). The standalone release
-profile was removed. Poly Music adds local decoding and alignment for untimed lyrics.

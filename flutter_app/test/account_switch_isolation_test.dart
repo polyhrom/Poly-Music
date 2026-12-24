@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:poly_music/api.dart';
 import 'package:poly_music/app_gradient.dart';
 import 'package:poly_music/smart_wave.dart';
+import 'package:poly_music/src/rust/api/core.dart' show Track;
 import 'package:poly_music/src/rust/api/library.dart';
 import 'package:poly_music/src/rust/frb_generated.dart';
 import 'package:poly_music/sync.dart';
@@ -16,6 +17,30 @@ import 'package:poly_music/web_core.dart';
 
 class _InMemoryLibraryCore extends WebRustCore {
   final Map<String, String> store = {};
+
+  @override
+  Future<List<Track>> crateApiLibraryFavorites() async {
+    final raw = store['favorites_v1'] ?? '';
+    return raw.split('\n').where((line) => line.isNotEmpty).map((line) {
+      final fields = line.split('\x1f');
+      return Track(
+        source: fields[0],
+        id: fields[1],
+        title: fields[2],
+        artist: fields[3],
+        artwork: fields[4],
+        durationSec: double.parse(fields[5]),
+        url: '',
+      );
+    }).toList();
+  }
+
+  @override
+  Future<void> crateApiLibraryLikeTracks({required List<Track> tracks}) async {
+    store['favorites_v1'] = [
+      for (final t in tracks) _wireTrack(t.source, t.id, t.title, t.artist),
+    ].join('\n');
+  }
 
   @override
   Future<String?> crateApiLibraryGetSetting({required String key}) async => store[key];
@@ -260,6 +285,39 @@ void main() {
     debugUnfollowArtistOverride = (s, n) async => server.unfollowArtist(s, n);
     debugPutSessionThemeOverride = (_) async => {'ok': true};
   }
+
+  test('guest edits survive restart, login and logout without cloud uploads', () async {
+    final server = makeTwoAccountServer();
+    bindServer(server);
+    await enterGuestLibrary();
+    final local = _wireTrack('local', '/music/g.mp3', 'Guest', 'Artist');
+    final remote = _wireTrack('youtube', 'g2', 'Other', 'Artist');
+    final playlist = 'guest1\x1eMix\x1e$remote\x1e$local';
+    core.store['favorites_v1'] = '$local\n$remote';
+    core.store['flutter_playlists_v1'] = playlist;
+    core.store['fav_order_v1'] = 'local:/music/g.mp3\nyoutube:g2';
+    await enterGuestLibrary();
+    await syncNow();
+    expect(core.store['favorites_v1'], '$local\n$remote');
+    expect(core.store['flutter_playlists_v1'], playlist);
+    await Api.instance.acceptSession('tok-b', {'id': 5, 'username': 'admin'});
+    await syncNow();
+    expect(server.putLog, isEmpty);
+    expect(core.store['favorites_v1'], isNot(contains('Guest')));
+    expect(core.store['flutter_playlists_v1'], isEmpty);
+    await Api.instance.clearSession();
+    await forgetSyncState();
+    expect(core.store['favorites_v1'], '$local\n$remote');
+    expect(core.store['flutter_playlists_v1'], playlist);
+    expect(core.store['fav_order_v1'], 'local:/music/g.mp3\nyoutube:g2');
+
+    core.store['favorites_v1'] = '';
+    core.store['flutter_playlists_v1'] = '';
+    await Api.instance.acceptSession('tok-a', {'id': 1});
+    await Api.instance.clearSession();
+    expect(core.store['favorites_v1'], isEmpty);
+    expect(core.store['flutter_playlists_v1'], isEmpty);
+  });
 
   test('Account A -> Logout -> Account B -> Logout -> Account A has ZERO cross-account contamination', () async {
     final server = makeTwoAccountServer();

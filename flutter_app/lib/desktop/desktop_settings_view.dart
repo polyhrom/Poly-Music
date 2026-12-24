@@ -3316,10 +3316,12 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
       builder: (context, _) {
         final updater = AppUpdater.instance;
         final rel = updater.available;
-        final defaultSub = _isLinux
-            ? tr('Настольный клиент для Linux')
-            : tr('Настольный клиент для Windows');
-        final sub = updater.status ?? defaultSub;
+        final sub = updater.status ?? switch (defaultTargetPlatform) {
+          TargetPlatform.macOS => tr('Настольный клиент для macOS'),
+          TargetPlatform.linux => tr('Настольный клиент для Linux'),
+          TargetPlatform.windows => tr('Настольный клиент для Windows'),
+          _ => tr('Настольный клиент'),
+        };
         final showBusySpinner = updater.stage == UpdateStage.checking ||
             updater.stage == UpdateStage.verifying ||
             updater.stage == UpdateStage.installing;

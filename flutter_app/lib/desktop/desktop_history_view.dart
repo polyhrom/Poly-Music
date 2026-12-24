@@ -244,38 +244,15 @@ class _DesktopHistoryViewState extends State<DesktopHistoryView> {
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            tr('ХРОНОЛОГИЯ').toUpperCase(),
-                            style: TextStyle(
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 1.8,
-                              color: inkMute,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            tr('История'),
-                            style: TextStyle(
-                              fontSize: 28,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -0.75,
-                              height: 1.1,
-                              color: ink,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            tr('Что вы слушали'),
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: inkSoft,
-                            ),
-                          ),
-                        ],
+                      child: Text(
+                        tr('История'),
+                        style: TextStyle(
+                          fontSize: 28,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.75,
+                          height: 1.1,
+                          color: ink,
+                        ),
                       ),
                     ),
                     if (entries != null && entries.isNotEmpty)

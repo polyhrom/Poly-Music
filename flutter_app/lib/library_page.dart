@@ -2139,7 +2139,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
       return [
         SliverPadding(
           padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 32),
-          sliver: SliverToBoxAdapter(child: _Empty(tr('Жми ♥ в плеере — трек появится здесь.'))),
+          sliver: SliverToBoxAdapter(child: _Empty(tr('Жми ❤️ в плеере — трек появится здесь.'))),
         ),
       ];
     }
@@ -4962,7 +4962,7 @@ class _FlowLibraryFavoritesSliverState extends State<_FlowLibraryFavoritesSliver
                 )
               : _favs.isEmpty
                   ? SliverToBoxAdapter(
-                      child: _Empty(tr('Жми ♥ в плеере — трек появится здесь.')),
+                      child: _Empty(tr('Жми ❤️ в плеере — трек появится здесь.')),
                     )
                   : pairs.isEmpty
                       ? SliverToBoxAdapter(child: _Empty(tr('Ничего не найдено')))

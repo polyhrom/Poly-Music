@@ -1347,8 +1347,8 @@ class _DesktopPlayerBarState extends State<DesktopPlayerBar>
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _BarTitleLink(
-                title: title,
+              _BarTrackLink(
+                label: title,
                 hasTrack: hasTrack,
                 onTap: () {
                   tick();
@@ -1361,28 +1361,19 @@ class _DesktopPlayerBarState extends State<DesktopPlayerBar>
               ),
               if (artist.trim().isNotEmpty) ...[
                 const SizedBox(height: 2),
-                MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: GestureDetector(
-                    onTap: track == null || track.artist.trim().isEmpty
-                        ? null
-                        : () {
-                            tick();
-                            widget.nav.openArtistView(
-                              track.artist,
-                              source: track.source,
-                            );
-                          },
-                    child: Text(
-                      artist,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
+                _BarTrackLink(
+                  label: artist,
+                  hasTrack: hasTrack,
+                  isArtist: true,
+                  onTap: hasTrack
+                      ? () {
+                          tick();
+                          widget.nav.openArtistView(
+                            track.artist,
+                            source: track.source,
+                          );
+                        }
+                      : null,
                 ),
               ],
             ],
@@ -2378,48 +2369,57 @@ class _BarTogetherButton extends StatelessWidget {
   }
 }
 
-class _BarTitleLink extends StatefulWidget {
-  const _BarTitleLink({
-    required this.title,
+class _BarTrackLink extends StatefulWidget {
+  const _BarTrackLink({
+    required this.label,
+    this.isArtist = false,
     required this.hasTrack,
     required this.onTap,
   });
 
-  final String title;
+  final String label;
+  final bool isArtist;
   final bool hasTrack;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
 
   @override
-  State<_BarTitleLink> createState() => _BarTitleLinkState();
+  State<_BarTrackLink> createState() => _BarTrackLinkState();
 }
 
-class _BarTitleLinkState extends State<_BarTitleLink> {
+class _BarTrackLinkState extends State<_BarTrackLink> {
   bool _hovered = false;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final showLinkHover = widget.hasTrack && _hovered;
-    final content = MouseRegion(
-      cursor: SystemMouseCursors.click,
+    final style = TextStyle(
+      fontSize: widget.isArtist ? 12.5 : 14,
+      fontWeight: widget.isArtist ? null : FontWeight.w700,
+      color: showLinkHover || (!widget.isArtist && widget.hasTrack)
+          ? cs.onSurface
+          : cs.onSurfaceVariant,
+      decoration: showLinkHover ? TextDecoration.underline : TextDecoration.none,
+      decorationColor: cs.onSurface,
+    );
+    return MouseRegion(
+      cursor: widget.onTap == null
+          ? SystemMouseCursors.basic
+          : SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
         onTap: widget.onTap,
-        child: Marquee(
-          widget.title,
-          style: TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w700,
-            color: widget.hasTrack ? cs.onSurface : cs.onSurfaceVariant,
-            decoration:
-                showLinkHover ? TextDecoration.underline : TextDecoration.none,
-            decorationColor: cs.onSurface,
-          ),
-        ),
+        child: widget.isArtist
+            ? Text(
+                widget.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: style,
+              )
+            : Marquee(widget.label, style: style),
       ),
     );
-    return content;
   }
 }
 

@@ -248,12 +248,12 @@ void main() {
       );
       await _pumpSettled(tester);
 
-      // 1. Starts in Grid mode: shows List toggle icon ('Вид списка') and GridView.
+      // 1. Starts in Grid mode: shows List toggle icon ('Вид списка') and SliverGrid.
       expect(TileOrder.instance.isListView, isFalse);
       expect(find.byTooltip('Вид списка'), findsOneWidget);
       expect(find.byIcon(Icons.format_list_bulleted_rounded), findsOneWidget);
-      expect(find.byType(GridView), findsOneWidget);
-      expect(find.byType(ReorderableListView), findsNothing);
+      expect(find.byType(SliverGrid), findsOneWidget);
+      expect(find.byType(SliverReorderableList), findsNothing);
       expect(find.text('Любимое'), findsOneWidget);
       expect(find.text('Пост-панк волна'), findsOneWidget);
       expect(find.text('Дрим-поп'), findsOneWidget);
@@ -266,7 +266,7 @@ void main() {
       expect(fakeCore.settings['tiles_view'], 'list');
       expect(find.byTooltip('Вид плитками'), findsOneWidget);
       expect(find.byIcon(Icons.grid_view_rounded), findsOneWidget);
-      expect(find.byType(ReorderableListView), findsOneWidget);
+      expect(find.byType(SliverReorderableList), findsOneWidget);
 
       // Preserves Любимое custom star icon, subtitles, downloaded & pinned indicators, 3-dots & drag handles.
       expect(find.byIcon(Icons.star_rounded), findsOneWidget);
@@ -280,7 +280,7 @@ void main() {
       expect(find.byIcon(Icons.more_vert_rounded), findsNWidgets(4));
       expect(find.byIcon(Icons.drag_handle_rounded), findsNWidgets(4));
 
-      // Verify 56x56 compact cover thumbnail geometry on list rows.
+      // Verify 52x52 compact cover thumbnail geometry on list rows.
       final favCoverClip = find.ancestor(
         of: find.byIcon(Icons.star_rounded),
         matching: find.byType(SizedBox),
@@ -288,7 +288,7 @@ void main() {
       final coverBoxes = favCoverClip
           .evaluate()
           .map((e) => e.renderObject as RenderBox)
-          .where((b) => (b.size.width - 56).abs() < 0.5 && (b.size.height - 56).abs() < 0.5)
+          .where((b) => (b.size.width - 52).abs() < 0.5 && (b.size.height - 52).abs() < 0.5)
           .toList();
       expect(coverBoxes, isNotEmpty);
 
@@ -327,7 +327,7 @@ void main() {
       expect(TileOrder.instance.isListView, isTrue);
       expect(TileOrder.instance.order, equals(orderAfter));
       expect(find.byTooltip('Вид плитками'), findsOneWidget);
-      expect(find.byType(ReorderableListView), findsOneWidget);
+      expect(find.byType(SliverReorderableList), findsOneWidget);
       expect(find.text('Любимое · 4 трека'), findsOneWidget);
     },
   );
@@ -359,7 +359,7 @@ void main() {
         await _pumpSettled(tester);
         expect(tester.takeException(), isNull);
         expect(find.byTooltip('Вид плитками'), findsOneWidget);
-        expect(find.byType(ReorderableListView), findsOneWidget);
+        expect(find.byType(SliverReorderableList), findsOneWidget);
       }
       await tester.binding.setSurfaceSize(null);
     },

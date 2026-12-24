@@ -15,6 +15,7 @@ import 'api.dart';
 import 'app_gradient.dart'
     show appGradient, clearAccountPinnedGradientArt, currentDeviceThemePayload, loadAppGradient;
 import 'artist_page.dart' show downloadsVersion;
+import 'guest_library.dart';
 import 'history.dart' show historyVersion;
 import 'library_page.dart' show playlistsVersion;
 import 'listen_sync.dart'
@@ -232,7 +233,7 @@ Future<bool> canPublishProfileFor(int accountId) async {
 /// Wires sync & session isolation hooks synchronously (safe to call before `Api.restore()`).
 void wireAccountSyncHooks() {
   TileOrder.instance.onSyncRequested = () => scheduleSync();
-  Api.instance.onSessionCleared = () => wipeLocalAccountData();
+  Api.instance.onSessionCleared = kIsWeb ? wipeLocalAccountData : enterGuestLibrary;
   Api.instance.onBeforeSessionStart = (accountId) => prepareForAccountSignIn(accountId);
 }
 
@@ -371,6 +372,19 @@ Future<void> ensureLocalAccountOwnership(int accountId) async {
   });
 }
 
+/// A normal guest restart uses the live SQLite library without copying it.
+/// Finish an interrupted session change before exposing the library to a guest.
+Future<void> enterGuestLibrary() => _serializedLifecycle(() async {
+      final owner = (await getSetting(key: syncOwnerAccountKey) ?? '').trim();
+      if (owner.isEmpty && await guestLibraryActive()) return;
+      if (owner.isNotEmpty || await hasParkedGuestLibrary() ||
+          (await loadCachedAccountMeta()) != null || Api.instance.account.value != null) {
+        await _wipeLocalAccountDataUnlocked(restoreGuest: true);
+      } else {
+        await activateGuestLibrary();
+      }
+    });
+
 /// Called right BEFORE committing a fresh login session (`Api._setSession`).
 /// Always wipes local account data whenever the stored owner does not match
 /// [accountId] — including when `sync_owner_account_id_v1` is empty (covering
@@ -381,6 +395,10 @@ Future<void> prepareForAccountSignIn(int accountId) => _serializedLifecycle(() a
       cancelScheduledSync();
       final storedOwner = (await getSetting(key: syncOwnerAccountKey) ?? '').trim();
       if (accountId <= 0 || storedOwner != '$accountId') {
+        if (!kIsWeb && storedOwner.isEmpty && !Api.instance.signedIn &&
+            await guestLibraryActive()) {
+          await parkGuestLibrary();
+        }
         await _wipeLocalAccountDataUnlocked();
         if (accountId > 0) {
           await setSetting(key: syncOwnerAccountKey, value: '$accountId');
@@ -393,7 +411,7 @@ Future<void> prepareForAccountSignIn(int accountId) => _serializedLifecycle(() a
       }
     });
 
-Future<void> _wipeLocalAccountDataUnlocked() async {
+Future<void> _wipeLocalAccountDataUnlocked({bool restoreGuest = false}) async {
   _syncSessionEpoch++;
   cancelScheduledSync();
   _dirtyEpoch++;
@@ -406,7 +424,9 @@ Future<void> _wipeLocalAccountDataUnlocked() async {
     for (final key in syncKeys) {
       try {
         await syncImport(key: key, value: '');
-      } catch (_) {}
+      } catch (_) {
+        if (key == 'favorites' || key == 'playlists') rethrow;
+      }
     }
     for (final key in _syncMetaKeys) {
       try {
@@ -423,6 +443,7 @@ Future<void> _wipeLocalAccountDataUnlocked() async {
     await resetWaveCollectionsAccountData();
     await resetSmartWaveAccountState();
     await clearAccountPinnedGradientArt();
+    if (restoreGuest) await activateGuestLibrary();
   });
 
   try {
@@ -898,7 +919,9 @@ Future<void> _saveBase(String key, String value, int rev) async {
 
 /// Clears all local account-scoped data and sync baselines on sign-out so the
 /// next account on this device starts completely isolated with zero cross-account merge.
-Future<void> forgetSyncState() => wipeLocalAccountData();
+Future<void> forgetSyncState() => !kIsWeb && !Api.instance.signedIn
+    ? enterGuestLibrary()
+    : wipeLocalAccountData();
 
 String _cleanWireField(String s) =>
     s.replaceAll(RegExp('[\u001f\u001e\r\n]'), ' ').trim();

@@ -1620,7 +1620,7 @@ class _DesktopLibraryViewState extends State<DesktopLibraryView> {
                 padding: const EdgeInsets.all(32),
                 child: Text(
                   isFav
-                      ? tr('Жми ♥ в плеере — трек появится здесь.')
+                      ? tr('Жми ❤️ в плеере — трек появится здесь.')
                       : tr('Пусто. Добавляй треки через ⋮ → «В плейлист…»'),
                   textAlign: TextAlign.center,
                   style: TextStyle(fontSize: 15, color: cs.onSurfaceVariant),

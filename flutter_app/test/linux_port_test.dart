@@ -368,6 +368,37 @@ void main() {
       },
     );
 
+    for (final (platform, name) in [
+      (TargetPlatform.macOS, 'macOS'),
+      (TargetPlatform.windows, 'Windows'),
+      (TargetPlatform.linux, 'Linux'),
+    ]) {
+      testWidgets('DesktopSettingsView shows $name client info', (tester) async {
+        tester.view.physicalSize = const Size(1280, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        final nav = DesktopNavController()..settingsTab = 4;
+        addTearDown(nav.dispose);
+
+        debugDefaultTargetPlatformOverride = platform;
+        try {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: polyTheme(resolveAccentColor('violet')),
+              home: Scaffold(body: DesktopSettingsView(nav: nav)),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 300));
+          expect(find.text('Настольный клиент для $name'), findsOneWidget);
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+        } finally {
+          debugDefaultTargetPlatformOverride = null;
+        }
+      });
+    }
+
     testWidgets(
       'DesktopSettingsView renders ALSA/PipeWire device picker, Linux client info, and keybinds dialog with quitApp',
       (tester) async {
@@ -412,7 +443,7 @@ void main() {
           expect(calls.any((c) => c.method == 'quitApp'), isTrue);
 
           // Playback tab: Устройство вывода (ALSA / PipeWire), not WASAPI.
-          final playbackTab = find.text('Воспроизведение');
+          final playbackTab = find.text('Звук');
           await tester.ensureVisible(playbackTab);
           await tester.pump();
           await tester.tap(playbackTab);
@@ -424,7 +455,7 @@ void main() {
           expect(find.text('Устройство вывода (WASAPI)'), findsNothing);
 
           // Storage & About tab: Настольный клиент для Linux.
-          final storageTab = find.text('Память и данные');
+          final storageTab = find.text('Данные и система');
           await tester.ensureVisible(storageTab);
           await tester.pump();
           await tester.tap(storageTab);
