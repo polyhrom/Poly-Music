@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Poly Music
+GenericName=Music Player
+Comment=Listen to SoundCloud, YouTube, Bandcamp and local audio
+Exec=/usr/bin/polymusic %u
+Icon=com.polyhrom.poly_music
+Terminal=false
+Categories=AudioVideo;Audio;Music;Player;
+MimeType=x-scheme-handler/polymusic;
+StartupWMClass=com.polyhrom.poly_music
+StartupNotify=true
