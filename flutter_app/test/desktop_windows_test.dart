@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:audio_service/audio_service.dart';
@@ -161,6 +162,67 @@ class _RecordingWinAudioBridge implements WinAudioBridge {
         loading: false,
         positionSec: 0.0,
         durationSec: 180.0,
+      );
+}
+
+class _DelayedLoadWinAudioBridge implements WinAudioBridge {
+  Completer<double>? pendingLoad;
+  bool loaded = false;
+  int loadCalls = 0;
+  int playCalls = 0;
+  final List<double> seekCalls = [];
+
+  @override
+  Future<double> load(int deck, String urlOrPath, double initialPosSec) async {
+    loadCalls++;
+    loaded = false;
+    final c = pendingLoad;
+    if (c != null) {
+      final dur = await c.future;
+      loaded = true;
+      return dur;
+    }
+    loaded = true;
+    return 180.0;
+  }
+
+  @override
+  Future<void> play(int deck) async {
+    playCalls++;
+    if (!loaded) {
+      throw Exception('AnyhowException(no track loaded)');
+    }
+  }
+
+  @override
+  Future<void> pause(int deck) async {}
+
+  @override
+  Future<void> stop(int deck) async {
+    loaded = false;
+  }
+
+  @override
+  Future<void> seek(int deck, double positionSec) async {
+    seekCalls.add(positionSec);
+  }
+
+  @override
+  Future<void> setVolume(int deck, double volume) async {}
+
+  @override
+  Future<void> setSpeed(int deck, double speed) async {}
+
+  @override
+  Future<void> setEq(int deck, double bassDb, double midDb, double trebleDb) async {}
+
+  @override
+  Future<WinAudioDeckSnapshot> poll(int deck) async => WinAudioDeckSnapshot(
+        playing: false,
+        completed: false,
+        loading: !loaded,
+        positionSec: 0.0,
+        durationSec: loaded ? 180.0 : 0.0,
       );
 }
 
@@ -1914,5 +1976,60 @@ void main() {
         debugDefaultTargetPlatformOverride = null;
       },
     );
+  });
+
+  group('WindowsRustJustAudioPlatform in-flight load race', () {
+    test('play() and seek() during buffering track switch do not throw no track loaded',
+        () async {
+      final bridge = _DelayedLoadWinAudioBridge();
+      final platform = WindowsRustJustAudioPlatform(bridge: bridge);
+      final player = await platform.init(InitRequest(id: 'win-inflight-test'));
+      final events = <PlaybackEventMessage>[];
+      final sub = player.playbackEventMessageStream.listen(events.add);
+
+      final source = ConcatenatingAudioSourceMessage(
+        id: 'q',
+        children: [
+          ProgressiveAudioSourceMessage(
+            id: '0',
+            uri: 'http://127.0.0.1:50000/t/a',
+          ),
+          ProgressiveAudioSourceMessage(
+            id: '1',
+            uri: 'http://127.0.0.1:50000/t/b',
+          ),
+        ],
+        useLazyPreparation: false,
+        shuffleOrder: [0, 1],
+      );
+
+      await player.load(LoadRequest(audioSourceMessage: source, initialIndex: 0));
+      expect(bridge.loadCalls, 1);
+
+      // Start switching to track 1 while native load is still in flight.
+      final gate = Completer<double>();
+      bridge.pendingLoad = gate;
+      final switchFuture = player.seek(SeekRequest(index: 1, position: Duration.zero));
+      await Future<void>.delayed(Duration.zero);
+
+      // Calling play() and seek() while track 1 is still downloading/buffering
+      // must NOT invoke native bridge.play() prematurely (which fails with
+      // `no track loaded`) and must defer the seek until load completes.
+      await player.play(PlayRequest());
+      await player.seek(SeekRequest(position: const Duration(seconds: 25)));
+      expect(bridge.playCalls, 0);
+      expect(bridge.seekCalls, isEmpty);
+      expect(events.where((e) => e.errorCode != null), isEmpty);
+
+      // Complete the native load: deferred seek and play must run cleanly.
+      gate.complete(180.0);
+      await switchFuture;
+      expect(bridge.seekCalls, [25.0]);
+      expect(bridge.playCalls, 1);
+      expect(events.where((e) => e.errorCode != null), isEmpty);
+
+      await sub.cancel();
+      await platform.disposePlayer(DisposePlayerRequest(id: 'win-inflight-test'));
+    });
   });
 }

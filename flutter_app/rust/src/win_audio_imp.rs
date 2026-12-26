@@ -181,6 +181,26 @@ mod imp {
     });
 
     static DECK_GEN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static DECK_GEN_NOTIFY: LazyLock<[tokio::sync::Notify; 2]> =
+        LazyLock::new(|| [tokio::sync::Notify::new(), tokio::sync::Notify::new()]);
+
+    fn bump_deck_gen(deck: usize) -> u64 {
+        let gen = DECK_GEN[deck].fetch_add(1, Ordering::SeqCst) + 1;
+        DECK_GEN_NOTIFY[deck].notify_waiters();
+        gen
+    }
+
+    async fn wait_load_superseded(deck: usize, gen: u64) {
+        loop {
+            let notified = DECK_GEN_NOTIFY[deck].notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if DECK_GEN[deck].load(Ordering::SeqCst) != gen {
+                return;
+            }
+            notified.await;
+        }
+    }
 
     static DECK_PARAMS: LazyLock<[Mutex<DeckParams>; 2]> = LazyLock::new(|| {
         [
@@ -1373,21 +1393,24 @@ mod imp {
             );
             crate::api::core::http()
         };
-        let resp = tokio::time::timeout(
-            Duration::from_secs(25),
-            client.get(url).send(),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("[poly:timeout] download timed out"))?
-        .map_err(|e| {
-            let chain = crate::api::core::redact_proxy_token(&crate::api::core::format_err_chain(&e));
-            let low = chain.to_lowercase();
-            if is_local && (low.contains("proxy") || low.contains("407")) {
-                anyhow::anyhow!("[poly:proxy_error] {chain}")
-            } else {
-                anyhow::anyhow!("{chain}")
-            }
-        })?;
+        let resp = tokio::select! {
+            biased;
+            _ = wait_load_superseded(deck, gen) => anyhow::bail!("load superseded"),
+            res = tokio::time::timeout(
+                Duration::from_secs(25),
+                client.get(url).send(),
+            ) => res
+                .map_err(|_| anyhow::anyhow!("[poly:timeout] download timed out"))?
+                .map_err(|e| {
+                    let chain = crate::api::core::redact_proxy_token(&crate::api::core::format_err_chain(&e));
+                    let low = chain.to_lowercase();
+                    if is_local && (low.contains("proxy") || low.contains("407")) {
+                        anyhow::anyhow!("[poly:proxy_error] {chain}")
+                    } else {
+                        anyhow::anyhow!("{chain}")
+                    }
+                })?,
+        };
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1433,11 +1456,20 @@ mod imp {
         let mut total_bytes = 0u64;
         let mut stream = resp.bytes_stream();
 
-        while let Some(chunk_res) =
-            tokio::time::timeout(Duration::from_secs(25), stream.next())
-                .await
-                .map_err(|_| anyhow::anyhow!("stream chunk timed out"))?
-        {
+        loop {
+            let next_item = tokio::select! {
+                biased;
+                _ = wait_load_superseded(deck, gen) => {
+                    drop(file);
+                    anyhow::bail!("load superseded");
+                }
+                res = tokio::time::timeout(Duration::from_secs(25), stream.next()) => {
+                    res.map_err(|_| anyhow::anyhow!("stream chunk timed out"))?
+                }
+            };
+            let Some(chunk_res) = next_item else {
+                break;
+            };
             if DECK_GEN[deck].load(Ordering::SeqCst) != gen {
                 drop(file);
                 anyhow::bail!("load superseded");
@@ -1532,7 +1564,7 @@ mod imp {
         } else {
             0.0
         };
-        let gen = DECK_GEN[d].fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = bump_deck_gen(d);
         {
             let mut st = DECK_STATES[d].lock().unwrap_or_else(|p| p.into_inner());
             if DECK_GEN[d].load(Ordering::SeqCst) == gen {
@@ -1656,7 +1688,7 @@ mod imp {
 
     pub(crate) fn stop(deck: i32) -> anyhow::Result<()> {
         let d = deck_idx(deck);
-        let gen = DECK_GEN[d].fetch_add(1, Ordering::SeqCst) + 1;
+        let gen = bump_deck_gen(d);
         call_worker(|reply| AudioCmd::Stop {
             deck: d,
             gen,
@@ -2133,6 +2165,107 @@ mod imp {
                     "expected direct path guard to reject {bad:?}"
                 );
             }
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[test]
+        fn download_to_temp_aborts_immediately_when_superseded() {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let base = std::env::temp_dir().join(format!(
+                "poly-win-audio-cancel-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+
+            // Case 1: server stalls BEFORE sending HTTP headers; superseding the
+            // deck generation must abort `download_to_temp` immediately (< 2s, not 25s).
+            crate::api::core::RT.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let srv = tokio::spawn(async move {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut buf = [0u8; 512];
+                        let _ = sock.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+
+                let deck = 1usize;
+                let gen = bump_deck_gen(deck);
+                let url = format!("http://127.0.0.1:{port}/stalled-headers");
+                let dir = base.clone();
+                let killer = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    bump_deck_gen(deck);
+                });
+
+                let t0 = Instant::now();
+                let err = download_to_temp(&url, deck, gen, &dir)
+                    .await
+                    .expect_err("superseded download must fail fast");
+                assert!(
+                    err.to_string().contains("load superseded"),
+                    "unexpected error: {err}"
+                );
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "expected fast cancellation, took {:?}",
+                    t0.elapsed()
+                );
+
+                let _ = killer.await;
+                srv.abort();
+            });
+
+            // Case 2: server sends 200 OK + first chunk then stalls mid-body.
+            crate::api::core::RT.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let srv = tokio::spawn(async move {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut buf = [0u8; 512];
+                        let _ = sock.read(&mut buf).await;
+                        let head = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(head.as_bytes()).await;
+                        let _ = sock.write_all(b"ID3\x03\x00\x00\x00\x00\x00\x00\xff\xfb\x90\x00").await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+
+                let deck = 1usize;
+                let gen = bump_deck_gen(deck);
+                let url = format!("http://127.0.0.1:{port}/stalled-body");
+                let dir = base.clone();
+                let killer = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    bump_deck_gen(deck);
+                });
+
+                let t0 = Instant::now();
+                let err = download_to_temp(&url, deck, gen, &dir)
+                    .await
+                    .expect_err("mid-body superseded download must fail fast");
+                assert!(
+                    err.to_string().contains("load superseded"),
+                    "unexpected error: {err}"
+                );
+                assert!(
+                    t0.elapsed() < Duration::from_secs(3),
+                    "expected fast mid-body cancellation, took {:?}",
+                    t0.elapsed()
+                );
+
+                let _ = killer.await;
+                srv.abort();
+            });
+
             let _ = std::fs::remove_dir_all(&base);
         }
     }

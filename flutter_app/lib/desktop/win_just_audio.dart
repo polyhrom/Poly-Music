@@ -336,8 +336,13 @@ class _WindowsAudioPlayer extends AudioPlayerPlatform {
   bool _bridgeEngaged = false;
   bool _disposed = false;
   int _loadGen = 0;
+  int _inFlightLoadGen = -1;
+  Duration? _pendingSeekPos;
   int _completedForGen = -1;
   String? _lastPolledError;
+
+  bool get _isLoadInFlight =>
+      _inFlightLoadGen != -1 && _inFlightLoadGen == _loadGen;
 
   @override
   Stream<PlaybackEventMessage> get playbackEventMessageStream => _eventCtrl.stream;
@@ -497,7 +502,14 @@ class _WindowsAudioPlayer extends AudioPlayerPlatform {
     final pathOrUrl = _normalizeUriForRust(entry.uri!);
     final initialSec = (startOffset + safePos).inMicroseconds / 1000000.0;
     _bridgeEngaged = true;
-    final rawDurSec = await _bridge.load(slot, pathOrUrl, initialSec);
+    _inFlightLoadGen = gen;
+    _pendingSeekPos = null;
+    final double rawDurSec;
+    try {
+      rawDurSec = await _bridge.load(slot, pathOrUrl, initialSec);
+    } finally {
+      if (_inFlightLoadGen == gen) _inFlightLoadGen = -1;
+    }
     if (_disposed || gen != _loadGen) {
       throw PlatformException(code: 'abort', message: 'Loading interrupted');
     }
@@ -512,7 +524,20 @@ class _WindowsAudioPlayer extends AudioPlayerPlatform {
     }
 
     _duration = _resolveEntryDuration(entry, rawDurSec);
-    _position = safePos;
+    var effectivePos = safePos;
+    final pendingSeek = _pendingSeekPos;
+    _pendingSeekPos = null;
+    if (pendingSeek != null) {
+      var clamped = pendingSeek.isNegative ? Duration.zero : pendingSeek;
+      if (_duration != null && clamped > _duration!) clamped = _duration!;
+      final seekSec = (startOffset + clamped).inMicroseconds / 1000000.0;
+      await _bridge.seek(slot, seekSec);
+      if (_disposed || gen != _loadGen) {
+        throw PlatformException(code: 'abort', message: 'Loading interrupted');
+      }
+      effectivePos = clamped;
+    }
+    _position = effectivePos;
     _completedForGen = -1;
     _lastPolledError = null;
     _processingState = ProcessingStateMessage.ready;
@@ -893,6 +918,14 @@ class _WindowsAudioPlayer extends AudioPlayerPlatform {
       return PlayResponse();
     }
 
+    if (_isLoadInFlight) {
+      // `_loadIndex` is still downloading/opening the track and will call
+      // `_bridge.play(slot)` as soon as Rust finishes loading (calling
+      // `_bridge.play` now fails with `no track loaded`).
+      _emitEvent();
+      return PlayResponse();
+    }
+
     if (_processingState == ProcessingStateMessage.ready ||
         _processingState == ProcessingStateMessage.buffering) {
       final hasNativeUri = _currentIndex != null &&
@@ -923,6 +956,12 @@ class _WindowsAudioPlayer extends AudioPlayerPlatform {
     _playing = false;
     _lastPlayCmdTime = DateTime.now();
     _stopPolling();
+    if (_isLoadInFlight) {
+      if (changed) _emitData(playing: false);
+      _emitEvent();
+      return PauseResponse();
+    }
+
     if (_processingState == ProcessingStateMessage.ready ||
         _processingState == ProcessingStateMessage.buffering) {
       _position = _projectedPosition();
@@ -1091,6 +1130,13 @@ class _WindowsAudioPlayer extends AudioPlayerPlatform {
     if (entry.uri == null) {
       _position = targetPos;
       _processingState = ProcessingStateMessage.ready;
+      _emitEvent();
+      return SeekResponse();
+    }
+
+    if (_isLoadInFlight) {
+      _pendingSeekPos = targetPos;
+      _position = targetPos;
       _emitEvent();
       return SeekResponse();
     }

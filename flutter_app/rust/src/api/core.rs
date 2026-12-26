@@ -30,10 +30,9 @@ pub struct Track {
 }
 
 pub(crate) static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    let workers = if cfg!(target_os = "windows") { 2 } else { 4 };
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
-        .max_blocking_threads(8)
+        .worker_threads(4)
+        .max_blocking_threads(32)
         .enable_all()
         .build()
         .expect("tokio runtime")
@@ -48,7 +47,7 @@ static PROXY_TOKEN: LazyLock<String> = LazyLock::new(|| {
     b.iter().map(|x| format!("{x:02x}")).collect()
 });
 static DNS_SEM: LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
-    LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(32)));
+    LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(8)));
 
 /// Shared DNS-rebinding guard blocking non-global resolved IPs (private, loopback,
 /// link-local, Tailscale `100.64.0.0/10`, ULA, NAT64, IPv4-compat, reserved, etc.).
@@ -2141,6 +2140,16 @@ async fn serve_rpc(
     Ok(())
 }
 
+async fn wait_peer_closed(sock: &mut TcpStream) {
+    let mut scratch = [0u8; 64];
+    loop {
+        match sock.read(&mut scratch).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
 async fn serve(mut sock: TcpStream) -> anyhow::Result<()> {
     // Read the request head (bounded in size and time to prevent Slowloris FD exhaustion).
     let mut buf = Vec::with_capacity(2048);
@@ -2406,7 +2415,11 @@ async fn serve(mut sock: TcpStream) -> anyhow::Result<()> {
         }
         if prewarm_mode == "full" {
             let max_bytes = parse_prefetch_max_bytes(max_bytes_hdr.as_deref());
-            let outcome = prefetch_track_full(&source, &id, max_bytes).await;
+            let outcome = tokio::select! {
+                biased;
+                _ = wait_peer_closed(&mut sock) => return Ok(()),
+                res = prefetch_track_full(&source, &id, max_bytes) => res,
+            };
             let gain_hdr = outcome
                 .gain_db
                 .map(|g| format!("X-Poly-Gain-Db: {g:.3}\r\n"))
@@ -2424,7 +2437,11 @@ async fn serve(mut sock: TcpStream) -> anyhow::Result<()> {
             sock.write_all(resp.as_bytes()).await?;
             return Ok(());
         }
-        let gain = prewarm_track(&source, &id).await;
+        let gain = tokio::select! {
+            biased;
+            _ = wait_peer_closed(&mut sock) => return Ok(()),
+            res = prewarm_track(&source, &id) => res,
+        };
         let gain_hdr = gain.map(|g| format!("X-Poly-Gain-Db: {g:.3}\r\n")).unwrap_or_default();
         let resp = format!("HTTP/1.1 204 No Content\r\n{gain_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n");
         sock.write_all(resp.as_bytes()).await?;
