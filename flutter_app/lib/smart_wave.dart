@@ -677,6 +677,9 @@ Future<bool> toggleTrackFavoriteWithWave(Track t, {bool? inWave}) async {
     liked ? 'like' : 'unlike',
     inWave: iw,
   );
+  if (liked) {
+    audio.notifyRadioTrackLiked(t);
+  }
   flushWaveFeedback();
   return liked;
 }
@@ -1113,80 +1116,84 @@ Future<List<Track>> fastLocalRelatedPool({
     }
 
     if (seed != null) {
-      tryAddSeed(seed.source, seed.id, seed.artist);
-    }
+      // Seeded radio must stay strictly anchored to the requested seed — never
+      // mix recent listens, favorites, or followed artists from other genres.
+      if (seed.id.isNotEmpty) {
+        seeds.add((seed.source, seed.id));
+      }
+    } else {
+      // Load favorites & followed artists so we draw diverse multi-artist & multi-source seeds
+      // instead of letting the last 1–2 SoundCloud tracks dominate the entire local pool.
+      List<Track> favs = const <Track>[];
+      Set<String> followedNorms = const <String>{};
+      try {
+        favs = List<Track>.of(await favorites());
+      } catch (_) {}
+      try {
+        final flw = await followed();
+        followedNorms = {
+          for (final f in flw)
+            if (_primaryArtistNorm(f.name).isNotEmpty) _primaryArtistNorm(f.name),
+        };
+      } catch (_) {}
 
-    // Load favorites & followed artists so we draw diverse multi-artist & multi-source seeds
-    // instead of letting the last 1–2 SoundCloud tracks dominate the entire local pool.
-    List<Track> favs = const <Track>[];
-    Set<String> followedNorms = const <String>{};
-    try {
-      favs = List<Track>.of(await favorites());
-    } catch (_) {}
-    try {
-      final flw = await followed();
-      followedNorms = {
-        for (final f in flw)
-          if (_primaryArtistNorm(f.name).isNotEmpty) _primaryArtistNorm(f.name),
-      };
-    } catch (_) {}
+      // At most 1 recent track when library exists (prevents single-artist recent hijacking)
+      final recentCap = favs.isEmpty ? 3 : 1;
+      var addedRecent = 0;
+      for (final r in recent) {
+        if (addedRecent >= recentCap || seeds.length >= maxSeeds) break;
+        final s = r['source'] as String? ?? '';
+        final id = r['id'] as String? ?? '';
+        final ar = r['artist'] as String? ?? '';
+        if (tryAddSeed(s, id, ar)) addedRecent++;
+      }
 
-    // At most 1 recent track when library exists (prevents single-artist recent hijacking)
-    final recentCap = favs.isEmpty ? 3 : 1;
-    var addedRecent = 0;
-    for (final r in recent) {
-      if (addedRecent >= recentCap || seeds.length >= maxSeeds) break;
-      final s = r['source'] as String? ?? '';
-      final id = r['id'] as String? ?? '';
-      final ar = r['artist'] as String? ?? '';
-      if (tryAddSeed(s, id, ar)) addedRecent++;
-    }
-
-    // Deduplicate favorites by artist FIRST so an artist with 30 likes never hogs the seed draw,
-    // and interleave YouTube & SoundCloud seeds for true source diversity!
-    if (seeds.length < maxSeeds && favs.isNotEmpty) {
-      final rng = math.Random();
-      final byArtist = <String, List<Track>>{};
-      for (final f in favs) {
-        if (f.source != 'youtube' && f.source != 'soundcloud') continue;
-        final norm = _primaryArtistNorm(f.artist);
-        if (norm.isEmpty || bannedNorms.contains(norm) || seenArtists.contains(norm)) {
-          continue;
+      // Deduplicate favorites by artist FIRST so an artist with 30 likes never hogs the seed draw,
+      // and interleave YouTube & SoundCloud seeds for true source diversity!
+      if (seeds.length < maxSeeds && favs.isNotEmpty) {
+        final rng = math.Random();
+        final byArtist = <String, List<Track>>{};
+        for (final f in favs) {
+          if (f.source != 'youtube' && f.source != 'soundcloud') continue;
+          final norm = _primaryArtistNorm(f.artist);
+          if (norm.isEmpty || bannedNorms.contains(norm) || seenArtists.contains(norm)) {
+            continue;
+          }
+          byArtist.putIfAbsent(norm, () => <Track>[]).add(f);
         }
-        byArtist.putIfAbsent(norm, () => <Track>[]).add(f);
-      }
-      final flwPicks = <Track>[];
-      final ytPicks = <Track>[];
-      final scPicks = <Track>[];
-      for (final entry in byArtist.entries) {
-        final pick = entry.value[rng.nextInt(entry.value.length)];
-        if (followedNorms.contains(entry.key)) {
-          flwPicks.add(pick);
-        } else if (pick.source == 'youtube') {
-          ytPicks.add(pick);
-        } else {
-          scPicks.add(pick);
+        final flwPicks = <Track>[];
+        final ytPicks = <Track>[];
+        final scPicks = <Track>[];
+        for (final entry in byArtist.entries) {
+          final pick = entry.value[rng.nextInt(entry.value.length)];
+          if (followedNorms.contains(entry.key)) {
+            flwPicks.add(pick);
+          } else if (pick.source == 'youtube') {
+            ytPicks.add(pick);
+          } else {
+            scPicks.add(pick);
+          }
         }
-      }
-      flwPicks.shuffle(rng);
-      ytPicks.shuffle(rng);
-      scPicks.shuffle(rng);
+        flwPicks.shuffle(rng);
+        ytPicks.shuffle(rng);
+        scPicks.shuffle(rng);
 
-      // Prioritize up to 2 followed-artist seeds first
-      for (final t in flwPicks.take(2)) {
-        if (seeds.length >= maxSeeds) break;
-        tryAddSeed(t.source, t.id, t.artist);
-      }
-      // Interleave YouTube & SoundCloud favorites so neither source starves the other
-      final maxLen = math.max(ytPicks.length, scPicks.length);
-      for (var i = 0; i < maxLen && seeds.length < maxSeeds; i++) {
-        if (i < ytPicks.length) tryAddSeed(ytPicks[i].source, ytPicks[i].id, ytPicks[i].artist);
-        if (seeds.length >= maxSeeds) break;
-        if (i < scPicks.length) tryAddSeed(scPicks[i].source, scPicks[i].id, scPicks[i].artist);
-      }
-      for (final t in flwPicks.skip(2)) {
-        if (seeds.length >= maxSeeds) break;
-        tryAddSeed(t.source, t.id, t.artist);
+        // Prioritize up to 2 followed-artist seeds first
+        for (final t in flwPicks.take(2)) {
+          if (seeds.length >= maxSeeds) break;
+          tryAddSeed(t.source, t.id, t.artist);
+        }
+        // Interleave YouTube & SoundCloud favorites so neither source starves the other
+        final maxLen = math.max(ytPicks.length, scPicks.length);
+        for (var i = 0; i < maxLen && seeds.length < maxSeeds; i++) {
+          if (i < ytPicks.length) tryAddSeed(ytPicks[i].source, ytPicks[i].id, ytPicks[i].artist);
+          if (seeds.length >= maxSeeds) break;
+          if (i < scPicks.length) tryAddSeed(scPicks[i].source, scPicks[i].id, scPicks[i].artist);
+        }
+        for (final t in flwPicks.skip(2)) {
+          if (seeds.length >= maxSeeds) break;
+          tryAddSeed(t.source, t.id, t.artist);
+        }
       }
     }
     if (seeds.isEmpty) return const <Track>[];
@@ -1402,7 +1409,9 @@ Future<List<Track>> _runSmartWave({
   bool freshOnly = false,
   bool stateless = false,
 }) async {
-  if (!stateless) {
+  // Seeded requests must stay stateless so previous radio/wave styles never bleed in.
+  final effectiveStateless = stateless || seed != null;
+  if (!effectiveStateless) {
     waveDirectionChanged.value = false;
   }
   final nopeSet = <String>{};
@@ -1435,15 +1444,16 @@ Future<List<Track>> _runSmartWave({
       _smartWaveResetEpoch == startEpoch;
 
   // Cancel any pending 150ms feedback flush so we send claimed events once here,
-  // except in stateless mode where live session feedback must stay untouched.
+  // except in stateless/seeded mode where live session feedback must stay untouched.
   List<Map<String, dynamic>> feedbackBatch = const [];
-  if (!stateless) {
+  if (!effectiveStateless) {
     _waveFeedbackTimer?.cancel();
     feedbackBatch = WaveFeedback.claim();
   }
   try {
     final (recent, heardLog) = await waveContext(40);
     if (!stillValid()) return const <Track>[];
+    final effectiveRecent = seed != null ? const <Map<String, dynamic>>[] : recent;
     // Prioritize active player queue, disliked tracks, and NEWEST listens first
     // so `.take(400)` never drops currently queued tracks or recent listens.
     final (initialBannedIds, _) = _collectBannedTrackSets(waveTrackBans.value);
@@ -1456,7 +1466,7 @@ Future<List<Track>> _runSmartWave({
     };
     // Only count explicit dislikes or skips that actually happened inside wave mode
     // so quick previews in Search/Playlists don't trigger wave direction changes.
-    final skippedArtists = stateless
+    final skippedArtists = effectiveStateless
         ? const <String>[]
         : <String>[
             for (final e in feedbackBatch)
@@ -1464,13 +1474,13 @@ Future<List<Track>> _runSmartWave({
                   (e['artist'] as String? ?? '').isNotEmpty)
                 e['artist'] as String,
           ];
-    final effectiveMood = (moodOverride ?? (stateless ? 0 : waveMood.value)).clamp(0, 4);
-    final effectiveChar = (characterOverride ?? (moodOverride != null || stateless ? 0 : waveCharacter.value)).clamp(0, 4);
+    final effectiveMood = (moodOverride ?? (effectiveStateless ? 0 : waveMood.value)).clamp(0, 4);
+    final effectiveChar = (characterOverride ?? (moodOverride != null || effectiveStateless ? 0 : waveCharacter.value)).clamp(0, 4);
     final allowLocalCandidates =
         (genreOverride == null || genreOverride.isEmpty) && eraOverride == null && !freshOnly;
     final clientCandidates = allowLocalCandidates
         ? await _gatherLocalWaveCandidates(
-            recent: recent,
+            recent: effectiveRecent,
             heard: heard,
             nopeSet: nopeSet,
             bannedNorms: bannedNorms,
@@ -1479,14 +1489,14 @@ Future<List<Track>> _runSmartWave({
         : const <Map<String, dynamic>>[];
     if (!stillValid()) return const <Track>[];
     final r = await Api.instance.post('/api/music/wave', {
-      'recent': recent,
+      'recent': effectiveRecent,
       'heard': heard.take(400).toList(),
       'skipped_artists': skippedArtists,
       'feedback': feedbackBatch,
       'character': effectiveChar,
       'mood': effectiveMood,
       'duration_filter': waveDurationFilter.value,
-      if (stateless) 'stateless': true,
+      if (effectiveStateless) 'stateless': true,
       if (genreOverride != null && genreOverride.isNotEmpty) 'genre': genreOverride,
       'era': ?eraOverride,
       if (freshOnly) 'fresh_only': true,
@@ -1502,7 +1512,7 @@ Future<List<Track>> _runSmartWave({
         },
     });
     if (!stillValid()) return const <Track>[];
-    if (!stateless) {
+    if (!effectiveStateless) {
       WaveFeedback.consume(feedbackBatch);
       _applyWaveMeta(r);
     }
@@ -1543,7 +1553,7 @@ Future<List<Track>> _runSmartWave({
         eraOverride == null &&
         !freshOnly &&
         !stateless;
-    if (!stateless) {
+    if (!effectiveStateless) {
       waveDirectionChanged.value = r['direction_changed'] == true;
     }
     if (isDefault && !kIsWeb && stillValid()) {
@@ -1556,7 +1566,7 @@ Future<List<Track>> _runSmartWave({
     }
     return tracks;
   } catch (_) {
-    if (!stateless && stillValid()) {
+    if (!effectiveStateless && stillValid()) {
       WaveFeedback.release(feedbackBatch);
     }
     return stillValid() ? localFallback() : const <Track>[];

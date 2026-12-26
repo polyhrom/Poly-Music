@@ -36,7 +36,7 @@ import 'search_source_wheel.dart'
 import 'settings_page.dart' show tick;
 import 'silk_wave.dart' show PolySilkWave;
 import 'selection.dart';
-import 'smart_wave.dart' show smartWave;
+import 'track_radio.dart' show startTrackRadio;
 import 'src/rust/api/core.dart';
 import 'src/rust/api/library.dart';
 import 'sync.dart' show syncVersion, toggleArtistFollowWithServer;
@@ -1506,25 +1506,8 @@ void showTrackMenu(
               ],
               ListTile(tileColor: Colors.transparent, leading: const Icon(Icons.radio_rounded), title: Text(tr('Радио по треку'), maxLines: 1, overflow: TextOverflow.ellipsis), onTap: () async {
                 Navigator.pop(ctx);
-                Future<List<Track>> moreSeeded() async {
-                  try {
-                    final next = Api.instance.signedIn ? await smartWave(seed: t) : const <Track>[];
-                    final base = next.isNotEmpty ? next : await related(source: t.source, id: t.id);
-                    return base.where((x) => x.source != t.source || x.id != t.id).toList();
-                  } catch (_) {
-                    return const <Track>[];
-                  }
-                }
-                var l = const <Track>[];
                 try {
-                  final w = Api.instance.signedIn ? await smartWave(seed: t) : const <Track>[];
-                  l = w.isNotEmpty
-                      ? w.where((x) => x.source != t.source || x.id != t.id).toList()
-                      : await related(source: t.source, id: t.id);
-                } catch (_) {}
-                if (!context.mounted) return;
-                try {
-                  await audio.playList([t, ...l], 0, more: moreSeeded, wave: false);
+                  await startTrackRadio(audio, t);
                 } catch (_) {}
               }),
               if (includeSourceSwitch && t.title.trim().isNotEmpty)
@@ -1897,30 +1880,8 @@ class _PolyTrackMenuPopoverState extends State<_PolyTrackMenuPopover>
       label: tr('Радио по треку'),
       onTap: () async {
         widget.onDismiss();
-        Future<List<Track>> moreSeeded() async {
-          try {
-            final next = Api.instance.signedIn
-                ? await smartWave(seed: t)
-                : const <Track>[];
-            final base =
-                next.isNotEmpty ? next : await related(source: t.source, id: t.id);
-            return base.where((x) => x.source != t.source || x.id != t.id).toList();
-          } catch (_) {
-            return const <Track>[];
-          }
-        }
-        var l = const <Track>[];
         try {
-          final w = Api.instance.signedIn
-              ? await smartWave(seed: t)
-              : const <Track>[];
-          l = w.isNotEmpty
-              ? w.where((x) => x.source != t.source || x.id != t.id).toList()
-              : await related(source: t.source, id: t.id);
-        } catch (_) {}
-        if (!ctx.mounted) return;
-        try {
-          await audio.playList([t, ...l], 0, more: moreSeeded, wave: false);
+          await startTrackRadio(audio, t);
         } catch (_) {}
       },
     ));

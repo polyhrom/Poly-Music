@@ -84,6 +84,7 @@ import 'search_source_wheel.dart' show SearchSourceWheelPicker;
 import 'settings_page.dart';
 import 'shared_playlist_page.dart';
 import 'smart_wave.dart';
+import 'track_radio.dart' show initTrackRadioSettings;
 import 'snow_overlay.dart';
 import 'social.dart';
 import 'updater.dart' show AppUpdater, FloatingUpdateBar;
@@ -173,6 +174,7 @@ Future<void> main() async {
     }).catchError((_) {}),
     audio.loadAudioSettings(),
     initWaveSettings(),
+    initTrackRadioSettings(),
     if (restoredId > 0) ensureLocalAccountOwnership(restoredId),
   ]);
   if (Api.instance.signedIn) {

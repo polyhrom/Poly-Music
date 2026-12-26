@@ -66,6 +66,16 @@ import 'smart_wave.dart'
         waveDurationFilter,
         waveMood,
         waveShowStreak;
+import 'track_radio.dart'
+    show
+        setTrackRadioDiscoveryMode,
+        setTrackRadioFilterVariants,
+        setTrackRadioLiveAdapt,
+        setTrackRadioSeamless,
+        trackRadioDiscoveryMode,
+        trackRadioFilterVariants,
+        trackRadioLiveAdapt,
+        trackRadioSeamless;
 import 'src/rust/api/core.dart';
 import 'src/rust/api/library.dart';
 import 'sync.dart' show lastSync;
@@ -3355,6 +3365,105 @@ class _SettingsPageState extends State<SettingsPage> {
                 onChanged: (v) {
                   tick();
                   setWaveShowStreak(v);
+                },
+              ),
+            ),
+          ),
+        ],
+      ),
+      SettingsGroup(
+        title: tr('Радио по треку'),
+        rows: [
+          ValueListenableBuilder<int>(
+            valueListenable: trackRadioDiscoveryMode,
+            builder: (context, mode, _) => ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              tileColor: Colors.transparent,
+              leading: const SettingsIcon(Icons.explore_rounded),
+              title: Text(tr('Уровень открытий')),
+              subtitle: Text(
+                tr('Баланс между похожими хитами и малоизвестными артистами'),
+              ),
+              trailing: PolySettingsDropdown<int>(
+                value: mode,
+                minMenuWidth: 185,
+                options: [
+                  PolyDropdownOption(
+                    value: 0,
+                    label: tr('Знакомое и популярное'),
+                  ),
+                  PolyDropdownOption(
+                    value: 1,
+                    label: tr('Сбалансированно'),
+                  ),
+                  PolyDropdownOption(
+                    value: 2,
+                    label: tr('Редкие находки'),
+                  ),
+                ],
+                onChanged: (v) {
+                  tick();
+                  unawaited(setTrackRadioDiscoveryMode(v));
+                },
+              ),
+            ),
+          ),
+          settingsDivider(cs),
+          ValueListenableBuilder<bool>(
+            valueListenable: trackRadioFilterVariants,
+            builder: (context, on, _) => ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              tileColor: Colors.transparent,
+              leading: const SettingsIcon(Icons.tune_rounded),
+              title: Text(tr('Фильтр ремиксов и вариаций')),
+              subtitle: Text(
+                tr('Скрывать ремиксы, slowed, sped up, live и каверы'),
+              ),
+              trailing: PolySettingsSwitch(
+                value: on,
+                onChanged: (v) {
+                  tick();
+                  unawaited(setTrackRadioFilterVariants(v));
+                },
+              ),
+            ),
+          ),
+          settingsDivider(cs),
+          ValueListenableBuilder<bool>(
+            valueListenable: trackRadioLiveAdapt,
+            builder: (context, on, _) => ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              tileColor: Colors.transparent,
+              leading: const SettingsIcon(Icons.auto_awesome_rounded),
+              title: Text(tr('Адаптация к пропускам и лайкам')),
+              subtitle: Text(
+                tr('Убирать пропущенных артистов и усиливать понравившиеся треки'),
+              ),
+              trailing: PolySettingsSwitch(
+                value: on,
+                onChanged: (v) {
+                  tick();
+                  unawaited(setTrackRadioLiveAdapt(v));
+                },
+              ),
+            ),
+          ),
+          settingsDivider(cs),
+          ValueListenableBuilder<bool>(
+            valueListenable: trackRadioSeamless,
+            builder: (context, on, _) => ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+              tileColor: Colors.transparent,
+              leading: const SettingsIcon(Icons.playlist_play_rounded),
+              title: Text(tr('Не перезапускать текущий трек')),
+              subtitle: Text(
+                tr('Подменять только следующую очередь без обрыва воспроизведения'),
+              ),
+              trailing: PolySettingsSwitch(
+                value: on,
+                onChanged: (v) {
+                  tick();
+                  unawaited(setTrackRadioSeamless(v));
                 },
               ),
             ),
