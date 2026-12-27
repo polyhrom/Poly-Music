@@ -34,6 +34,7 @@ import '../player_extras.dart' show favoritesVersion;
 import '../poly_minimal_icons.dart' show PolyIconKind, PolyMinimalIcon;
 import '../settings_page.dart' show tick;
 import '../smart_wave.dart' show smartWave, toggleTrackFavoriteWithWave;
+import '../track_radio.dart' show startTrackRadio;
 import '../src/rust/api/core.dart' show Snippet, Track, snippet;
 import '../src/rust/api/library.dart' show isFavorite;
 import '../src/rust/api/win_audio.dart'
@@ -1420,17 +1421,7 @@ class _DesktopPlayerBarState extends State<DesktopPlayerBar>
     final handler = _safeAudio();
     if (handler == null) return;
     try {
-      final list = await smartWave(seed: track);
-      if (list.isEmpty) return;
-      final rest = list
-          .where((x) => x.source != track.source || x.id != track.id)
-          .toList();
-      await handler.playList(
-        [track, ...rest],
-        0,
-        more: () => smartWave(seed: track),
-        wave: true,
-      );
+      await startTrackRadio(handler, track);
     } catch (_) {}
   }
 

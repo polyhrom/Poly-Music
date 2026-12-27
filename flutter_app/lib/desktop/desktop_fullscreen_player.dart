@@ -30,6 +30,7 @@ import '../offline_manager.dart' show OfflineManager;
 import '../player_extras.dart' show favoritesVersion;
 import '../settings_page.dart' show tick;
 import '../smart_wave.dart' show smartWave, toggleTrackFavoriteWithWave;
+import '../track_radio.dart' show startTrackRadio;
 import '../src/rust/api/core.dart' show Snippet, Track, snippet;
 import '../src/rust/api/library.dart' show isFavorite;
 import 'desktop_dialogs.dart'
@@ -359,17 +360,7 @@ class _DesktopPlayerViewState extends State<DesktopPlayerView>
 
   Future<void> _startTrackWave(PolyAudioHandler handler, Track track) async {
     try {
-      final list = await smartWave(seed: track);
-      if (list.isEmpty) return;
-      final rest = list
-          .where((x) => x.source != track.source || x.id != track.id)
-          .toList();
-      await handler.playList(
-        [track, ...rest],
-        0,
-        more: () => smartWave(seed: track),
-        wave: true,
-      );
+      await startTrackRadio(handler, track);
     } catch (_) {}
   }
 

@@ -335,8 +335,8 @@ pub async fn radio(
         "context": {"client": {
             "clientName": MUSIC_CLIENT_NAME,
             "clientVersion": MUSIC_CLIENT_VERSION,
-            "hl": "ru",
-            "gl": "RU",
+            "hl": "en",
+            "gl": "US",
             "visitorData": visitor,
         }},
         "videoId": video_id,

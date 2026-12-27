@@ -3875,6 +3875,18 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       WaveFeedback.note(t.source, t.id, t.title, t.artist, outcome, inWave: isWave, listenedSec: playedSec);
       recordWaveOutcome(outcome, inWave: isWave);
     }
+    final radioCb = _onRadioOutcome;
+    if (radioCb != null) {
+      final sessionOutcome = outcome ??
+          (manualSkip && (durSec <= 0 || frac < 0.30) ? 'skip' : null);
+      if (sessionOutcome != null) {
+        radioCb(t, sessionOutcome, playedSec);
+        final pruneFn = _shouldPruneOnSkip;
+        if (sessionOutcome == 'skip' && playedSec < 18.0 && pruneFn != null) {
+          unawaited(removeUpcomingWhere((cand) => pruneFn(cand, t)));
+        }
+      }
+    }
   }
 
   DateTime? _lastFetchRetry;
@@ -4026,7 +4038,7 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         // Keep endless wave & normal radio buffered if a previous refill failed transiently.
         final ahead = (tracks.length - 1 - i) + _pending.length;
         if (ahead <= 5 &&
-            !_loadingMore &&
+            !(_loadingMore && _loadingMoreGen == _refillGen) &&
             room == null &&
             !_loopAll &&
             !_shouldLoopShuffledBase &&
@@ -4361,7 +4373,16 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   Future<List<Track>> Function()? _more;
+  void Function(Track track, String outcome, double playedSec)? _onRadioOutcome;
+  bool Function(Track candidate, Track skipped)? _shouldPruneOnSkip;
   bool _loadingMore = false;
+  int _loadingMoreGen = -1;
+  int _refillGen = 0;
+
+  /// Notifies the active Track Radio session (if any) that the user liked [t].
+  void notifyRadioTrackLiked(Track t) {
+    _onRadioOutcome?.call(t, 'like', 0);
+  }
 
   Future<List<Track>> _radio() {
     final last = tracks.last;
@@ -4930,6 +4951,79 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     });
   }
 
+  /// Starts an isolated Track Radio queue from [seed].
+  ///
+  /// When [seed] is already the active track in a local playback session,
+  /// replaces only the upcoming queue seamlessly without restarting playback.
+  Future<void> startRadioQueue(
+    Track seed, {
+    required Future<List<Track>> Function() more,
+    void Function(Track track, String outcome, double playedSec)? onOutcome,
+    bool Function(Track candidate, Track skipped)? shouldPruneOnSkip,
+    bool seamless = true,
+  }) async {
+    final cur = current;
+    final st = _ap.processingState;
+    final alreadyPlayingSeed =
+        seamless &&
+        room == null &&
+        !_restoredUnloaded &&
+        _loadingGen == -1 &&
+        tracks.isNotEmpty &&
+        cur != null &&
+        _key(cur) == _key(seed) &&
+        (st == ProcessingState.ready || st == ProcessingState.buffering);
+
+    if (alreadyPlayingSeed) {
+      final safeIdx = (_currentIdx ?? _activeIdx ?? 0).clamp(0, tracks.length - 1);
+      final gen = _gen;
+      _refillGen++;
+      _cancelCrossfade();
+      _resetPreparedCrossfade();
+      _cancelFetchMoreRetry();
+      isWave = false;
+      _loopAll = false;
+      loopKey = null;
+      shuffleOn.value = false;
+      _unshuffledFull = null;
+      _preShuffleUpcoming = null;
+      _userQueuedCount = 0;
+      _pending.clear();
+      _more = more;
+      _onRadioOutcome = onOutcome;
+      _shouldPruneOnSkip = shouldPruneOnSkip;
+
+      for (var idx = tracks.length - 1; idx > safeIdx; idx--) {
+        if (gen != _gen || room != null || idx >= tracks.length) return;
+        tracks.removeAt(idx);
+        if (idx < _items.length) _items.removeAt(idx);
+        try {
+          await _ap.removeAudioSourceAt(idx);
+        } catch (_) {}
+      }
+      if (gen != _gen || room != null) return;
+      queue.add(List.of(_items));
+      unawaited(_syncLoop());
+      _scheduleSavePlayback();
+      if (!_ap.playing) {
+        _userWantsPlaying = true;
+        await _startDeckPlay(_ap);
+      }
+      _extend(safeIdx);
+      return;
+    }
+
+    await playList(
+      [seed],
+      0,
+      more: more,
+      wave: false,
+      shuffle: false,
+      onRadioOutcome: onOutcome,
+      shouldPruneOnSkip: shouldPruneOnSkip,
+    );
+  }
+
   Future<void> playList(
     List<Track> list,
     int index, {
@@ -4940,8 +5034,11 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     bool applySourceOverrides = true,
     bool autoPlay = true,
     Duration? initialPosition,
+    void Function(Track track, String outcome, double playedSec)? onRadioOutcome,
+    bool Function(Track candidate, Track skipped)? shouldPruneOnSkip,
   }) async {
     final playGen = ++_gen;
+    _refillGen++;
     _markTrackSwitch();
     _cancelPendingErrorRecovery();
     _cancelNetworkRecovery();
@@ -4981,6 +5078,11 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     _knownDurMs = 0;
     _finalized = false;
     _more = more ?? (wave ? smartWave : null);
+    _onRadioOutcome = onRadioOutcome;
+    _shouldPruneOnSkip = shouldPruneOnSkip;
+    if (_more != null && effectiveList.length == 1 && _loopAll) {
+      _loopAll = false;
+    }
     _userQueuedCount = 0;
     loopKey = null;
     _preShuffleUpcoming = null;
@@ -5313,21 +5415,28 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   /// Endless lookahead refill: keeps >= 8 tracks queued ahead of current playback.
   Future<void> _fetchMore(int i) async {
-    if (room != null || _loadingMore || tracks.isEmpty || _restoredUnloaded) return;
+    if (room != null ||
+        (_loadingMore && _loadingMoreGen == _refillGen) ||
+        tracks.isEmpty ||
+        _restoredUnloaded) {
+      return;
+    }
     if (_loopAll || _shouldLoopShuffledBase) return;
     final curIdx = _currentIdx ?? i;
     final ahead = (tracks.length - 1 - curIdx) + _pending.length;
     if (ahead > 8) return;
 
-    _loadingMore = true;
-    _lastFetchRetry = DateTime.now();
     final gen = _gen;
+    final refillGen = _refillGen;
+    _loadingMore = true;
+    _loadingMoreGen = refillGen;
+    _lastFetchRetry = DateTime.now();
     final tailKey = _safeTrackKey(tracks.last);
     try {
       final rawFetched = await (_more ?? _radio)();
-      if (gen != _gen) return;
+      if (gen != _gen || refillGen != _refillGen) return;
       final fetched = await resolveTracksWithSourceOverrides(rawFetched);
-      if (gen != _gen) return;
+      if (gen != _gen || refillGen != _refillGen) return;
 
       final fullHave = <String>{
         for (final t in tracks) _key(t),
@@ -5416,7 +5525,7 @@ class PolyAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       _logDiag('fallback_retry_err after=$tailKey: $e');
       _scheduleFetchMoreRetryIfStarved(gen);
     } finally {
-      _loadingMore = false;
+      if (_loadingMoreGen == refillGen) _loadingMore = false;
     }
   }
 

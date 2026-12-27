@@ -36,6 +36,16 @@ import '../profile_theme_source_card.dart';
 import '../settings_page.dart';
 import '../smart_wave.dart';
 import '../social.dart';
+import '../track_radio.dart'
+    show
+        setTrackRadioDiscoveryMode,
+        setTrackRadioFilterVariants,
+        setTrackRadioLiveAdapt,
+        setTrackRadioSeamless,
+        trackRadioDiscoveryMode,
+        trackRadioFilterVariants,
+        trackRadioLiveAdapt,
+        trackRadioSeamless;
 import '../wave_taste_picker.dart'
     show WaveFollowedArtistsPreview, showWaveTastePickerDialog;
 import '../src/rust/api/core.dart';
@@ -2690,6 +2700,10 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
         waveStreak,
         waveBans,
         waveTrackBans,
+        trackRadioDiscoveryMode,
+        trackRadioFilterVariants,
+        trackRadioLiveAdapt,
+        trackRadioSeamless,
       ]),
       builder: (_, _) {
         final warm = waveWarm.value || waveListenedCount.value >= 30;
@@ -2944,7 +2958,99 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
           ],
         );
 
-        return _buildTwoColSplit(leftCol, rightCol);
+        final trackRadioSection = _SettingsSection(
+          title: tr('Радио по треку'),
+          children: [
+            _SettingsRow(
+              icon: Icons.explore_rounded,
+              minimalIcon: PolyIconKind.wave,
+              iconColor: ink2,
+              title: tr('Уровень открытий'),
+              subtitle: tr(
+                'Баланс между похожими хитами и малоизвестными артистами',
+              ),
+              trailing: PolySettingsDropdown<int>(
+                value: trackRadioDiscoveryMode.value,
+                minMenuWidth: 195,
+                options: [
+                  PolyDropdownOption(
+                    value: 0,
+                    label: tr('Знакомое и популярное'),
+                  ),
+                  PolyDropdownOption(
+                    value: 1,
+                    label: tr('Сбалансированно'),
+                  ),
+                  PolyDropdownOption(
+                    value: 2,
+                    label: tr('Редкие находки'),
+                  ),
+                ],
+                onChanged: (mode) async {
+                  tick();
+                  await setTrackRadioDiscoveryMode(mode);
+                },
+              ),
+            ),
+            _SettingsRow(
+              icon: Icons.tune_rounded,
+              minimalIcon: PolyIconKind.ban,
+              iconColor: ink2,
+              title: tr('Фильтр ремиксов и вариаций'),
+              subtitle: tr(
+                'Скрывать ремиксы, slowed, sped up, live и каверы',
+              ),
+              trailing: PolySettingsSwitch(
+                value: trackRadioFilterVariants.value,
+                onChanged: (v) async {
+                  tick();
+                  await setTrackRadioFilterVariants(v);
+                },
+              ),
+            ),
+            _SettingsRow(
+              icon: Icons.auto_awesome_rounded,
+              minimalIcon: PolyIconKind.heart,
+              iconColor: ink2,
+              title: tr('Адаптация к пропускам и лайкам'),
+              subtitle: tr(
+                'Убирать пропущенных артистов и усиливать понравившиеся треки',
+              ),
+              trailing: PolySettingsSwitch(
+                value: trackRadioLiveAdapt.value,
+                onChanged: (v) async {
+                  tick();
+                  await setTrackRadioLiveAdapt(v);
+                },
+              ),
+            ),
+            _SettingsRow(
+              icon: Icons.playlist_play_rounded,
+              minimalIcon: PolyIconKind.queue,
+              iconColor: ink2,
+              title: tr('Не перезапускать текущий трек'),
+              subtitle: tr(
+                'Подменять только следующую очередь без обрыва воспроизведения',
+              ),
+              trailing: PolySettingsSwitch(
+                value: trackRadioSeamless.value,
+                onChanged: (v) async {
+                  tick();
+                  await setTrackRadioSeamless(v);
+                },
+              ),
+            ),
+          ],
+        );
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _buildTwoColSplit(leftCol, rightCol),
+            const SizedBox(height: 18),
+            trackRadioSection,
+          ],
+        );
       },
     );
   }

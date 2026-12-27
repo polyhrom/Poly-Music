@@ -559,10 +559,10 @@ void main() {
       }
     });
 
-    test('all 6 target dictionaries have 100% key parity (2,118/2,118), zero empty, zero Cyrillic, and zero forbidden copy', () {
+    test('all 6 target dictionaries have 100% key parity (2,129/2,129), zero empty, zero Cyrillic, and zero forbidden copy', () {
       final enKeys = i18nEnMap.keys.toSet();
       expect(enKeys.length, greaterThanOrEqualTo(2099));
-      expect(enKeys.length, 2118);
+      expect(enKeys.length, 2129);
       final cyrRe = RegExp(r'[А-Яа-яЁё]');
       final forbiddenRe = RegExp(
         r'(gratuit\s+(pour\s+toujours|à\s+jamais)|gratuitement\s+pour\s+toujours|'

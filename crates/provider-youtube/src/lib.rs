@@ -76,7 +76,7 @@ pub async fn radio(video_id: &str) -> Result<Vec<polyhrome_shared::SearchCandida
     if !valid_video_id(video_id) {
         return Err(ProviderError::NotFound(video_id.to_string()));
     }
-    innertube::radio(&HTTP_CLIENT, video_id, 25).await
+    innertube::radio(&HTTP_CLIENT, video_id, 35).await
 }
 
 use std::io::Read;
